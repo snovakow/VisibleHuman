@@ -29,6 +29,7 @@ import {
 } from 'three/tsl'
 import type { Node, UniformNode } from 'three/webgpu'
 import { wallMiddle } from '../../../rig/rigFile.ts'
+import { wallRise } from '../../blendedRays.ts'
 import { boneDensity } from '../../../volume/density.ts'
 import { bodyCoverage, type Triple } from '../../../volume/format.ts'
 import type { BlendClaim, BlendedRead } from '../../body/blendedRead.ts'
@@ -68,9 +69,9 @@ import { hitDepth, rayQuad } from '../rayQuad.ts'
 //
 // Blended, through the blended read (src/render/body/blendedRead.ts), a step reads the scan where the blend of the
 // joints about it carries it onto the step's point, so flesh bends with the bones. The skin there is the lesser of the
-// coverage and its side's measure of the wall wherever the wall has parted, so a face the pose bares is as smooth as
-// the skin, and the cuts are a third field, how far the point lies inside them in the scan, crossed and halved as the
-// skin and the bone are. The reads about a crossing are made in the scan along the ray as the blend's slope at the
+// coverage and its side's measure of the wall as a coverage where it has parted, so a face the pose bares is as smooth
+// as the skin, and the cuts are a third field, how far the point lies inside them in the scan, crossed and halved as
+// the skin and the bone are. The reads about a crossing are made in the scan along the ray as the blend's slope at the
 // step inside the surface takes it there, and the surface's normal, the cut face's among them, is carried back out by
 // the joints' turns there, summed by their shares, as the surface style's skinned normals are. The shadows still go
 // through the rigid read, from where the blended read finds each surface
@@ -586,17 +587,21 @@ export function raytrace(sampler: BodySampler, cue: DepthCue, posed?: PosedRead,
       // traces just where Motion none does
       const restOf = (frame: Frame, point: Node<'vec3'>) => select(frame.still, point, blended.restNear(frame, point))
       const posedOutward = (frame: Frame, normal: Node<'vec3'>) => select(frame.still, normal, blended.posedNormal(frame.turn, normal))
+      // A side's measure of its wall as the coverage of flesh that ends there, at the body decision at the wall and
+      // whole half a voxel into the flesh, as wallCoverage in blendedRays.ts has it and says why: beside the body's
+      // own coverage the measure as it stands rises so slowly that a skin by a parted wall would never stand in full
+      const wallCover = (measure: Node<'float'>) => clamp(measure.sub(wallMiddle).div(voxelDepth.mul(wallRise)).add(skinIso), 0, 1)
       // The skin's and the bone's fields at a point of the scan as a frame's side holds them: where its wall has parted,
       // its flesh ends at the wall, by the frame's measure carried to the point
       const tissueAt = (frame: Frame, rest: Node<'vec3'>) => {
         const both = sampler.fieldsAt(rest).toVar()
-        const measure = blended.measureNear(frame, rest).div(255).toVar()
+        const wall = wallCover(blended.measureNear(frame, rest)).toVar()
         const bone = both.y.sub(boneThreshold)
         return {
           coverage: both.x,
-          skin: select(frame.parted, min(both.x, measure), both.x).sub(skinIso),
-          bone: select(frame.parted, min(bone, measure.sub(wallMiddle / 255)), bone),
-          measure,
+          skin: select(frame.parted, min(both.x, wall), both.x).sub(skinIso),
+          bone: select(frame.parted, min(bone, wall.sub(skinIso)), bone),
+          wall,
         }
       }
       // How far a point of the scan lies inside the cuts, in voxels, which the skin and the bone are cut by
@@ -660,9 +665,9 @@ export function raytrace(sampler: BodySampler, cue: DepthCue, posed?: PosedRead,
         const boneHere = boneThreshold.negate().toVar()
         const cutHere = float(1).toVar()
         If(nextFrame.found, () => {
-          const measure = nextFrame.measure.div(255)
-          skinHere.assign(select(nextFrame.parted, min(fields.x, measure), fields.x).sub(skinIso))
-          boneHere.assign(select(nextFrame.parted, min(fields.y.sub(boneThreshold), measure.sub(wallMiddle / 255)), fields.y.sub(boneThreshold)))
+          const wall = wallCover(nextFrame.measure)
+          skinHere.assign(select(nextFrame.parted, min(fields.x, wall), fields.x).sub(skinIso))
+          boneHere.assign(select(nextFrame.parted, min(fields.y.sub(boneThreshold), wall.sub(skinIso)), fields.y.sub(boneThreshold)))
           cutHere.assign(cutAt(nextFrame.read))
         })
         const skinNext = skinInside.toVar()
@@ -723,7 +728,7 @@ export function raytrace(sampler: BodySampler, cue: DepthCue, posed?: PosedRead,
               If(cutFace, () => {
                 restOutward.assign(blended.cutField(rest).outward)
               })
-                .ElseIf(bone.not().and(hitFrame.parted).and(tissue.measure.lessThan(tissue.coverage)), () => {
+                .ElseIf(bone.not().and(hitFrame.parted).and(tissue.wall.lessThan(tissue.coverage)), () => {
                   restOutward.assign(blended.wallOutward(rest, hitFrame.side))
                 })
                 .Else(() => {

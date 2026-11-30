@@ -353,7 +353,10 @@ export function createBlendedRead(): BlendedRead {
           })
           return skin
         }
-        Loop(2, ({ i: pass }) => {
+        // Each loop that another runs inside holds its count in a variable of its own: three calls every loop's count
+        // `i`, so an outer loop's count read inside an inner one would be the inner one's
+        Loop(2, ({ i: passCount }) => {
+          const pass = int(passCount).toVar()
           If(pass.equal(1).and(bitsIn(seen).lessThanEqual(mostJoints)), () => {
             Break()
           })
@@ -367,7 +370,8 @@ export function createBlendedRead(): BlendedRead {
             const joint1 = int(0).toVar()
             const joint2 = int(0).toVar()
             const joint3 = int(0).toVar()
-            Loop(jointNames.length, ({ i: joint }) => {
+            Loop(jointNames.length, ({ i: jointCount }) => {
+              const joint = int(jointCount).toVar()
               If(seen.shiftRight(joint).bitAnd(1).equal(1), () => {
                 const share = float(0).toVar()
                 Loop(8, ({ i: corner }) => {
@@ -666,7 +670,9 @@ export function createBlendedRead(): BlendedRead {
             const goOn = bool(false).toVar()
             const goOnFrom = vec3(0).toVar()
             const goOnSide = int(0).toVar()
-            Loop(4, ({ i: attempt }) => {
+            // The count is held in a variable, since the solve's own loop runs inside this one and reads it
+            Loop(4, ({ i: attemptCount }) => {
+              const attempt = int(attemptCount).toVar()
               const tried = bool(false).toVar()
               const start = vec3(0).toVar()
               const side = int(0).toVar()

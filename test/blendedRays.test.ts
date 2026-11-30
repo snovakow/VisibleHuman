@@ -24,6 +24,8 @@ import {
   packLattice,
   readStep,
   solve,
+  wallCoverage,
+  wallRise,
   warmGathers,
   type BlendPose,
   type Gathered,
@@ -381,6 +383,43 @@ void test("flesh of another chain with no wall to a side is read as its own chai
   t.diagnostic(`${checked} foreign points; read as the side's, ${apart} would be carried over half a millimetre from where their own chain carries them, at most ${farthest.toFixed(0)} mm`)
   assert.ok(checked > 20000, `only ${checked} foreign points`)
   assert.ok(apart > 100, `only ${apart} carried elsewhere as the side's`)
+})
+
+void test("a side's measure of its wall, read as a coverage, stands whole within a voxel of a wall the pose has parted", (t) => {
+  const pose = posingOf(armsOut())
+  const gathered = createGathered()
+  const voxel = Math.min(...volume.spacing)
+  // At the wall it's the body decision itself, so a face lies just where the measure crosses the wall
+  assert.equal(wallCoverage(128, voxel), 128 / 255)
+  assert.ok(wallCoverage(127, voxel) < 128 / 255 && wallCoverage(129, voxel) > 128 / 255)
+  let beside = 0
+  let whole = 0
+  let asItStands = 0
+  const slopes: number[] = []
+  for (let n = 0; n < file.cells.chain.length; n += 7) {
+    const side = file.cells.chain[n]
+    if (side === noChain || file.cells.otherChain[n] === noChain || volume.coverage[n] < 250) continue
+    const point = cellCentre(n).add(new Vector3(0.37, -0.21, 0.44).multiply(new Vector3(...file.spacing)))
+    // The side's own flesh beside a wall the pose has parted, from half a voxel into it to four voxels in, which is as
+    // far ahead of a crossing as the trace looks for a skin to stand
+    if (!gather(cells, pose.blend, point, side, gathered) || !gathered.walled || !gathered.parted) continue
+    const depth = (gathered.measure - 128) / wallRise
+    if (depth < voxel / 2 || depth > 4 * voxel) continue
+    beside++
+    slopes.push(gathered.measureSlope.length())
+    if (wallCoverage(gathered.measure, voxel) === 1) whole++
+    // The trace draws a skin in full once its field stands a quarter over the body decision
+    if (gathered.measure / 255 >= 128 / 255 + 0.25) asItStands++
+  }
+  slopes.sort((a, b) => a - b)
+  const median = slopes[Math.floor(slopes.length / 2)]
+  t.diagnostic(`${beside} points of flesh beside a parted wall; the measure rises a median ${median.toFixed(1)} to the millimetre there; read as a coverage ${whole} are whole, where the measure as it stands is a quarter over the body decision at ${asItStands}`)
+  assert.ok(beside > 1500, `only ${beside} points beside a parted wall`)
+  assert.equal(whole, beside)
+  // As it stands the measure gets there only at the look's very end, so a skin by a wall never stood in full
+  assert.ok(asItStands < beside / 50)
+  // And it rises about as wallRise says, half the wall field's own slope, in the flesh beside a wall
+  assert.ok(median > wallRise * 0.6 && median < wallRise * 1.5, `the measure rises ${median} to the millimetre`)
 })
 
 // Whether a posed point lies in the body, by a search far wider than the read's: for each side a start's cell names, from

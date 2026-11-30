@@ -1,7 +1,7 @@
 import { Matrix4, Vector3 } from 'three'
 import { cellTexels, noOwnerChain } from '../rig/owners.ts'
 import type { Placement } from '../rig/pose.ts'
-import { noChain, type RigFile } from '../rig/rigFile.ts'
+import { noChain, wallSlope, type RigFile } from '../rig/rigFile.ts'
 import { mostJoints } from '../rig/sampling.ts'
 import type { Triple } from '../volume/format.ts'
 import { jointCount, type Box, type JointFrames } from './posedRays.ts'
@@ -51,6 +51,17 @@ export const coldGathers = 14
 // How far apart, in millimetres, the two sides of a wall must have moved before the wall is a face, as the posed
 // surface hides a wall face until its two skinnings part by more than this
 export const partedBy = 0.5
+// A side's measure of a wall read as a coverage: of flesh that ends at the wall, at the body decision at the wall and
+// whole half a voxel into the side's flesh, as the body's own coverage is at its skin and half a voxel in. The measure
+// is a distance, and rises far slower: wallSlope to each of its millimetres, which in the flesh beside a wall are two
+// of the scene's, so on the 4 mm level a sixteenth as fast as the coverage. A skin taken as the lesser of the coverage
+// and the measure as it stands would, wherever a parted wall is near, never come to stand as far over the body
+// decision as the trace asks of a skin it draws in full, and the faces a pose bares, with the skin beside them, would
+// be drawn part see-through. So the trace sets this beside the coverage in the measure's place; it crosses the body
+// decision where the measure crosses the wall, so no face moves
+export const wallRise = wallSlope / 2
+export const wallCoverage = (measure: number, voxel: number) => Math.min(Math.max(bodyShare + (measure - wallMiddle) / (wallRise * voxel), 0), 1)
+
 // The lattice of the inverse: its cells along x, y and z, spread over the posed bounds but none smaller than the least
 // size, so that a stretch of the flesh leaves no lattice cell within the body that no baked cell is carried into; it's
 // baked from one in latticeStride of the scan's cells along each axis, so 8 mm apart on the male
