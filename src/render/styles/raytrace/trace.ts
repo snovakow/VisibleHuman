@@ -28,8 +28,10 @@ import {
   vec4,
 } from 'three/tsl'
 import type { Node, UniformNode } from 'three/webgpu'
+import { wallMiddle } from '../../../rig/rigFile.ts'
 import { boneDensity } from '../../../volume/density.ts'
 import { bodyCoverage, type Triple } from '../../../volume/format.ts'
+import type { BlendClaim, BlendedRead } from '../../body/blendedRead.ts'
 import type { PosedRead } from '../../body/posedRead.ts'
 import type { BodySampler } from '../../body/sampler.ts'
 import type { CutBox } from '../../cuts.ts'
@@ -62,7 +64,15 @@ import { hitDepth, rayQuad } from '../rayQuad.ts'
 // found where it parts, stepped by the rig's cells. The cuts act in the scan; a face cut open is met where a step
 // crosses into the box the cuts leave, and is shaded as a cut face is, by that face of the box turned out with the
 // joint. A shadow's march goes through the read too, its own ray tested against every joint's whole box, so a moved
-// limb throws its shadow from where it now is. A body with no pose is traced as it always was, by a material of its own
+// limb throws its shadow from where it now is. A body with no pose is traced as it always was, by a material of its own.
+//
+// Blended, through the blended read (src/render/body/blendedRead.ts), a step reads the scan where the blend of the
+// joints about it carries it onto the step's point, so flesh bends with the bones. The skin there is the lesser of the
+// coverage and its side's measure of the wall wherever the wall has parted, so a face the pose bares is as smooth as
+// the skin, and the cuts are a third field, how far the point lies inside them in the scan, crossed and halved as the
+// skin and the bone are. The reads about a crossing are made in the scan along the ray as the blend's slope at the
+// step inside the surface takes it there, and the surface's normal, the cut face's among them, is carried back out by
+// that slope. The shadows still go through the rigid read, from where the blended read finds each surface
 
 // The skin lies where the coverage crosses the body decision, where the surface style meshes it too
 const skinIso = bodyCoverage / 255
@@ -119,9 +129,23 @@ const smoothingOffsets = [-0.5, 0.5]
 // A shadow's ray is tested against the joints' boxes as far as this, in millimetres, which no body reaches across
 const shadowReach = 1e5
 
+// How far along a ray, in millimetres, a blended read that finds nothing is carried on from the last one found: two of
+// the rig's 4 mm cells. Measured on the male in arms out, close by his left shoulder, at the fallback's whole-voxel
+// step: about one ray in thirty lost the flesh there for a step or a few, and of the steps carried that the last frame
+// still holds inside, four in five lie in flesh by the reference inverse, the rest in voids the fold opens in it
+const carryReach = 8
+
 // The traces as the shader's integers. The brain is traced as the bone is, alone: its surface is the same field's,
 // the texture's fourth channel, which holds the MRI then and is judged against the MRI threshold
 export const traceIndex: Record<Trace, number> = { skin: 0, bone: 1, both: 2, brain: 1 }
+
+// Where a blended hit reads the scan, and its way out of the surface there in the scan and carried out to the posed
+// scene
+interface HitFrame {
+  outward: Node<'vec3'>
+  rest: Node<'vec3'>
+  restOutward: Node<'vec3'>
+}
 
 export interface Raytrace {
   // The quad's colour: what the ray through each pixel met, premultiplied, with how much it covers as its alpha. The
@@ -151,9 +175,9 @@ export interface Raytrace {
   pose(): void
 }
 
-// The trace of the body a sampler reads, which must read the fields, darkened with depth by the cue, posed by the read
-// where one is given
-export function raytrace(sampler: BodySampler, cue: DepthCue, posed?: PosedRead): Raytrace {
+// The trace of the body a sampler reads, which must read the fields, darkened with depth by the cue, posed by the rigid
+// read or the blended one where one is given
+export function raytrace(sampler: BodySampler, cue: DepthCue, posed?: PosedRead, blended?: BlendedRead): Raytrace {
   // A voxel's size along the scene's x, y and z, in millimetres, for the slope's differences
   const { voxel } = sampler
   const cutMin = uniform(new Vector3())
@@ -211,15 +235,17 @@ export function raytrace(sampler: BodySampler, cue: DepthCue, posed?: PosedRead)
   const insideOf = (value: Node<'float'>): Node<'float'> => step(0, value)
 
   // A posed trace clips its rays to the posed bounds, whose faces a ray that starts inside a surface is cut on, and cues
-  // the depth across them
-  const entryMin = posed ? posed.boundsMin : cutMin
-  const entryMax = posed ? posed.boundsMax : cutMax
-  const rayCue = posed ? cue.within(posed.center, posed.half) : cue
+  // the depth across them; its shadows go through the rigid read, its own or the blended read's
+  const entryMin = posed ? posed.boundsMin : blended ? blended.boundsMin : cutMin
+  const entryMax = posed ? posed.boundsMax : blended ? blended.boundsMax : cutMax
+  const rayCue = posed ? cue.within(posed.center, posed.half) : blended ? cue.within(blended.center, blended.half) : cue
+  const shadowRead = posed ?? blended?.rigid
   // Where two joints claim a point, the one where the body's coverage is the greater keeps it
   const coverageAt = (rest: Node<'vec3'>) => sampler.fieldsAt(rest).x
 
   const depthNode = rayQuad(entryMin, entryMax, ({ origin, direction, viewDir, tEnter, tExit }) => {
     const ray = posed?.ray(origin, direction, tEnter, tExit, true)
+    const blendedRay = blended?.ray(origin, direction, tEnter, tExit, (rest) => sampler.fieldsAt(rest))
     const tracesSkin = trace.notEqual(traceIndex.bone).toVar()
     const tracesBone = trace.notEqual(traceIndex.skin).toVar()
     const at = (t: Node<'float'>): Node<'vec3'> => origin.add(direction.mul(t))
@@ -335,15 +361,15 @@ export function raytrace(sampler: BodySampler, cue: DepthCue, posed?: PosedRead)
     // grid, until it leaves the grid or the field stands in the way
     const litAt = (start: Node<'vec3'>, bone: Node<'bool'>): Node<'float'> => {
       const lit = float(1).toVar()
-      if (posed) {
+      if (shadowRead) {
         // Posed, the march runs through the read along a ray of its own, as far as the last joint it can meet
-        const shadowRay = posed.ray(start, toLight, float(0), float(shadowReach), false)
+        const shadowRay = shadowRead.ray(start, toLight, float(0), float(shadowReach), false)
         const s = float(0).toVar()
         Loop(maxShadowSteps, () => {
           If(s.greaterThan(shadowRay.to), () => {
             Break()
           })
-          const claim = posed.claim(shadowRay, s, start.add(toLight.mul(s)).toVar(), coverageAt, false)
+          const claim = shadowRead.claim(shadowRay, s, start.add(toLight.mul(s)).toVar(), coverageAt, false)
           If(claim.found.and(fieldOf(bone, claim.rest).greaterThanEqual(0)), () => {
             lit.assign(shadowShade)
             Break()
@@ -384,13 +410,17 @@ export function raytrace(sampler: BodySampler, cue: DepthCue, posed?: PosedRead)
     // the skin and any cut face laid over what's gathered, the skin at Opacity by how solidly it stands there and a
     // face cut through bone whole, and the ray ended at full cover or once little light is left, or at the last layer
     // where the bone isn't traced. Traced bone is only shaded here, for the steps inside it to lay
-    // Posed, a hit is read about where its joint, the one on the surface's inner side, takes it back to in the scan
-    const hit = (tHit: Node<'float'>, bone: Node<'bool'>, cutFace: Node<'bool'>, standing: Node<'float'>, joint?: Node<'int'>) => {
+    // Posed, a hit is read about where its joint, the one on the surface's inner side, takes it back to in the scan;
+    // blended, where the frame given has it, with its way out of the surface in the scan and as carried out
+    const hit = (tHit: Node<'float'>, bone: Node<'bool'>, cutFace: Node<'bool'>, standing: Node<'float'>, joint?: Node<'int'>, frame?: HitFrame) => {
       const p = at(tHit).toVar()
       const outward = vec3(0).toVar()
       let scanned: Node<'vec3'> = p
       let onFace = cutFace
-      if (posed && joint) {
+      if (frame) {
+        outward.assign(frame.outward)
+        scanned = frame.rest
+      } else if (posed && joint) {
         // Posed, the hit is read where its joint takes it back to in the scan; and a hit within the faces' tolerance
         // of the plane of an open cut there is on a cut face, which the halving found where the step crossed into the
         // box the cuts leave, and takes that plane's way out, turned out with the joint
@@ -419,7 +449,7 @@ export function raytrace(sampler: BodySampler, cue: DepthCue, posed?: PosedRead)
       // inside of a shell
       const normal = select(dot(outward, direction).greaterThan(0), outward.negate(), outward).toVar()
       // The way out of the surface where its colour is read
-      const away = posed && joint ? posed.restDirection(joint, outward) : outward
+      const away = frame ? frame.restOutward : posed && joint ? posed.restDirection(joint, outward) : outward
       const base = vec3(0).toVar()
       for (let read = 0; read < colourReads; read++) {
         const depth = voxelDepth.mul((read + 0.5) / colourReads)
@@ -520,89 +550,358 @@ export function raytrace(sampler: BodySampler, cue: DepthCue, posed?: PosedRead)
       return bone ? both.y.sub(boneThreshold) : both.x.sub(skinIso)
     }
 
-    // Where the ray enters the cut box inside a surface, the box's face is the hit: a cut face, bone before skin
-    sampleAt(tEnter, skinInside, boneInside, skinValue, boneValue)
-    const entryBone = boneInside.equal(1).toVar()
-    If(entryBone.or(skinInside.equal(1)), () => {
-      hit(tEnter, entryBone, bool(true), float(1), joints?.next)
-    })
-    joints?.last.assign(joints.next)
+    if (blended && blendedRay) {
+      // Blended, the read of each step's point, which is the read's own claim, and of the step before it: where in the
+      // scan it read, the blend's slope's inverse there, the posed point, its side and that side's wall there. The
+      // surface a crossing or a hit is on is one of the two, picked where it's read rather than copied, since every
+      // value a pixel's shader keeps at once costs it on a GPU with few registers
+      type Frame = Pick<BlendClaim, 'found' | 'read' | 'rows' | 'posed' | 'side' | 'parted' | 'measure' | 'slope' | 'still'>
+      const t = tEnter.toVar()
+      const lastFrame = {
+        found: bool(false).toVar(),
+        read: vec3(0).toVar(),
+        rows: [vec3(0).toVar(), vec3(0).toVar(), vec3(0).toVar()] as const,
+        posed: vec3(0).toVar(),
+        side: int(0).toVar(),
+        parted: bool(false).toVar(),
+        measure: float(0).toVar(),
+        slope: vec3(0).toVar(),
+        still: bool(false).toVar(),
+      }
+      const nextFrame = {
+        found: bool(false).toVar(),
+        read: vec3(0).toVar(),
+        rows: [vec3(0).toVar(), vec3(0).toVar(), vec3(0).toVar()] as const,
+        posed: vec3(0).toVar(),
+        side: int(0).toVar(),
+        parted: bool(false).toVar(),
+        measure: float(0).toVar(),
+        slope: vec3(0).toVar(),
+        still: bool(false).toVar(),
+      }
+      // One frame or the other, by a condition
+      const pick = (which: Node<'bool'>, a: Frame, b: Frame): Frame => ({
+        found: select(which, a.found, b.found),
+        read: select(which, a.read, b.read),
+        rows: [select(which, a.rows[0], b.rows[0]), select(which, a.rows[1], b.rows[1]), select(which, a.rows[2], b.rows[2])],
+        posed: select(which, a.posed, b.posed),
+        side: select(which, a.side, b.side),
+        parted: select(which, a.parted, b.parted),
+        measure: select(which, a.measure, b.measure),
+        slope: select(which, a.slope, b.slope),
+        still: select(which, a.still, b.still),
+      })
+      // A point near a frame's taken into the scan, and a way out of a surface there carried out to the posed scene, by
+      // the frame's slope, or left as they are where the blend moves nothing, so that the scan's pose traces just where
+      // Motion none does
+      const restOf = (frame: Frame, point: Node<'vec3'>) => select(frame.still, point, blended.restNear(frame, point))
+      const posedOutward = (frame: Frame, normal: Node<'vec3'>) => select(frame.still, normal, blended.posedNormal(frame.rows, normal))
+      // The skin's and the bone's fields at a point of the scan as a frame's side holds them: where its wall has parted,
+      // its flesh ends at the wall, by the frame's measure carried to the point
+      const tissueAt = (frame: Frame, rest: Node<'vec3'>) => {
+        const both = sampler.fieldsAt(rest).toVar()
+        const measure = blended.measureNear(frame, rest).div(255).toVar()
+        const bone = both.y.sub(boneThreshold)
+        return {
+          coverage: both.x,
+          skin: select(frame.parted, min(both.x, measure), both.x).sub(skinIso),
+          bone: select(frame.parted, min(bone, measure.sub(wallMiddle / 255)), bone),
+          measure,
+        }
+      }
+      // How far a point of the scan lies inside the cuts, in voxels, which the skin and the bone are cut by
+      const cutAt = (rest: Node<'vec3'>) => blended.cutField(rest).distance.div(voxelDepth)
+      // A field along the ray as a frame takes the ray into the scan, cut where asked
+      const alongFrame = (bone: boolean, frame: Frame, cut: boolean) => (distance: Node<'float'>) => {
+        const rest = restOf(frame, at(distance)).toVar()
+        const tissue = tissueAt(frame, rest)
+        const field = bone ? tissue.bone : tissue.skin
+        return cut ? min(field, cutAt(rest)) : field
+      }
+      // The way out of the skin or the bone at a point of the scan, against the slope of its field smoothed over a voxel,
+      // from central differences a voxel apart, as loopedGradient reads the rigid read's
+      const outwardIn = (bone: Node<'bool'>, frame: Frame, p: Node<'vec3'>) => {
+        const gradient = vec3(0).toVar()
+        const [low, high] = smoothingOffsets
+        Loop(3, ({ i: axis }) => {
+          const unit = vec3(select(axis.equal(0), float(1), float(0)), select(axis.equal(1), float(1), float(0)), select(axis.equal(2), float(1), float(0))).toVar()
+          const ahead = p.add(voxel.mul(unit)).toVar()
+          const behind = p.sub(voxel.mul(unit)).toVar()
+          const sumAhead = float(0).toVar()
+          const sumBehind = float(0).toVar()
+          Loop(smoothingOffsets.length ** 3, ({ i: corner }) => {
+            const offsetOf = (bit: number) => select(corner.shiftRight(bit).bitAnd(1).equal(1), float(high), float(low))
+            const offset = voxel.mul(vec3(offsetOf(2), offsetOf(1), offsetOf(0))).toVar()
+            const forward = tissueAt(frame, ahead.add(offset))
+            const backward = tissueAt(frame, behind.add(offset))
+            sumAhead.addAssign(select(bone, forward.bone, forward.skin))
+            sumBehind.addAssign(select(bone, backward.bone, backward.skin))
+          })
+          gradient.addAssign(unit.mul(sumAhead.div(smoothingOffsets.length ** 3).sub(sumBehind.div(smoothingOffsets.length ** 3))))
+        })
+        return gradient.negate().div(max(length(gradient), 1e-6))
+      }
 
-    // Then step by step, each step ending at the exit at the latest, a crossing of either surface since the last
-    // sample is narrowed down and hit, the nearer first where both are crossed. The skin is crossed either way, into
-    // the body or out of it, until its Layers are laid; the bone only into it, where it's lit for the steps inside it
-    // to lay
-    const t = tEnter.toVar()
-    // A posed ray reads nothing past the last of its joints, once a step has taken it there
-    const end = ray ? min(tExit, ray.to).toVar() : tExit
-    Loop(maxSteps, () => {
-      If(done.or(t.greaterThanEqual(end)), () => {
-        Break()
-      })
-      // The finer step wherever a surface traced could lie within one, by the fields as last sampled
-      const nearSkin = tracesSkin.and(skinValue.add(skinIso).greaterThan(nothing)).and(skinValue.add(skinIso).lessThan(whole))
-      const nearBone = tracesBone.and(boneValue.add(boneThreshold).greaterThan(nothing))
-      const stride = select(nearSkin.or(nearBone), fineStep, stepLength).toVar()
-      const tNext = min(t.add(stride), tExit).toVar()
-      const skinNext = skinInside.toVar()
-      const boneNext = boneInside.toVar()
-      sampleAt(tNext, skinNext, boneNext, skinValue, boneValue)
-      const crossedSkin = tracesSkin.and(spent.not()).and(skinNext.notEqual(skinInside)).toVar()
-      const crossedBone = tracesBone.and(boneInside.equal(0)).and(boneNext.equal(1)).toVar()
-      // Posed, a surface is read in the frame of the joint on its inner side: the skin's, which a ray may cross either
-      // way, at whichever end of the step is inside it, and the bone's at the step's end, since it's crossed only into
-      const skinJoint = joints ? select(skinInside.equal(1), joints.last, joints.next).toVar() : undefined
-      const boneJoint = joints?.next
-      If(crossedSkin.or(crossedBone), () => {
-        // A surface not crossed is placed beyond the step, so the other is the nearer
-        const beyond = tNext.add(stride).toVar()
-        const tSkin = beyond.toVar()
-        const tBone = beyond.toVar()
-        If(crossedSkin, () => {
-          tSkin.assign(crossingOf(along(false, skinJoint, true), t, tNext, skinInside))
+      // A ray starts in nothing, at the posed bounds, and its first step reads where it enters them, so that a ray whose
+      // camera stands inside the body meets the body at once, on the near plane, as a cut face, bone before skin
+      skinValue.assign(-skinIso)
+      boneValue.assign(boneThreshold.negate())
+      // A posed ray reads nothing past the last of its joints' boxes, grown by how far the blend carries their flesh
+      const end = min(tExit, blendedRay.to).toVar()
+      const first = bool(true).toVar()
+      // Where along the ray the read last found an answer
+      const foundAt = float(-shadowReach).toVar()
+      Loop(maxSteps.add(1), () => {
+        If(done.or(t.greaterThan(end)).or(first.not().and(t.greaterThanEqual(end))), () => {
+          Break()
         })
-        If(crossedBone, () => {
-          tBone.assign(crossingOf(along(true, boneJoint, true), t, tNext, boneInside))
+        const nearSkin = tracesSkin.and(skinValue.add(skinIso).greaterThan(nothing)).and(skinValue.add(skinIso).lessThan(whole))
+        const nearBone = tracesBone.and(boneValue.add(boneThreshold).greaterThan(nothing))
+        const stride = select(first, float(0), select(nearSkin.or(nearBone), fineStep, stepLength)).toVar()
+        const tNext = min(t.add(stride), tExit).toVar()
+        // One read of the blend a step, and the fields at the point it reads; the cuts act there, in the scan
+        const reading = tNext.greaterThanEqual(blendedRay.from).toVar()
+        // The step's point, held, as the claim's frame reads it after the block that reads it
+        const nextPoint = at(tNext).toVar()
+        const fields = vec2(0).toVar()
+        If(reading, () => {
+          const claim = blendedRay.step(nextPoint)
+          nextFrame.found.assign(claim.found)
+          nextFrame.read.assign(claim.read)
+          nextFrame.rows[0].assign(claim.rows[0])
+          nextFrame.rows[1].assign(claim.rows[1])
+          nextFrame.rows[2].assign(claim.rows[2])
+          nextFrame.posed.assign(claim.posed)
+          nextFrame.side.assign(claim.side)
+          nextFrame.parted.assign(claim.parted)
+          nextFrame.measure.assign(claim.measure)
+          nextFrame.slope.assign(claim.slope)
+          nextFrame.still.assign(claim.still)
+          fields.assign(claim.fields)
         })
-        // Both are hit in turn while the ray goes on, since the bone can lie within a step of the skin and the next
-        // step starts past them both. Each, once hit, is placed beyond the step too, so that it's hit once
-        Loop(2, () => {
-          If(done.or(min(tSkin, tBone).greaterThanEqual(beyond)), () => {
-            Break()
+        // A step before the stretch reads nothing
+        If(reading.not(), () => {
+          nextFrame.found.assign(false)
+        })
+        // A read that finds nothing soon after one that found the body is read through the last frame, carried on by its
+        // slope. Where the blend folds the flesh, as about a shoulder with the arm raised, a step can leave the sheet of
+        // flesh the last one read for one the read can't find, and the ray would leave the skin there and meet it again
+        // a step on, at a face inside the flesh; carried, the last frame's own field says whether the flesh goes on or
+        // ends, and where it ends the crossing is found there as any other
+        If(nextFrame.found, () => {
+          foundAt.assign(tNext)
+        }).ElseIf(reading.and(lastFrame.found).and(tNext.sub(foundAt).lessThanEqual(carryReach)), () => {
+          const rest = restOf(lastFrame, nextPoint).toVar()
+          nextFrame.found.assign(true)
+          nextFrame.read.assign(rest)
+          nextFrame.rows[0].assign(lastFrame.rows[0])
+          nextFrame.rows[1].assign(lastFrame.rows[1])
+          nextFrame.rows[2].assign(lastFrame.rows[2])
+          nextFrame.posed.assign(nextPoint)
+          nextFrame.side.assign(lastFrame.side)
+          nextFrame.parted.assign(lastFrame.parted)
+          nextFrame.measure.assign(blended.measureNear(lastFrame, rest))
+          nextFrame.slope.assign(lastFrame.slope)
+          nextFrame.still.assign(lastFrame.still)
+          fields.assign(sampler.fieldsAt(rest))
+        })
+        const skinHere = float(0).sub(skinIso).toVar()
+        const boneHere = boneThreshold.negate().toVar()
+        const cutHere = float(1).toVar()
+        If(nextFrame.found, () => {
+          const measure = nextFrame.measure.div(255)
+          skinHere.assign(select(nextFrame.parted, min(fields.x, measure), fields.x).sub(skinIso))
+          boneHere.assign(select(nextFrame.parted, min(fields.y.sub(boneThreshold), measure.sub(wallMiddle / 255)), fields.y.sub(boneThreshold)))
+          cutHere.assign(cutAt(nextFrame.read))
+        })
+        const skinNext = skinInside.toVar()
+        const boneNext = boneInside.toVar()
+        If(tracesSkin, () => {
+          skinValue.assign(skinHere)
+          skinNext.assign(insideOf(skinHere).mul(insideOf(cutHere)))
+        })
+        If(tracesBone, () => {
+          boneValue.assign(boneHere)
+          boneNext.assign(insideOf(boneHere).mul(insideOf(cutHere)))
+        })
+        const crossedSkin = bool(false).toVar()
+        If(first, () => {
+          If(boneNext.equal(1).or(skinNext.equal(1)), () => {
+            const outward = faceNormalAt(at(tNext), entryMin, entryMax).toVar()
+            const restOutward = select(nextFrame.still, outward, blended.restDirection(nextFrame.rows, outward)).toVar()
+            hit(tNext, boneNext.equal(1), bool(true), float(1), undefined, {
+              outward,
+              rest: nextFrame.read,
+              restOutward: restOutward.div(max(length(restOutward), 1e-6)),
+            })
           })
-          const bone = tBone.lessThanEqual(tSkin).toVar()
-          // The skin's field rises along the ray where it enters the body and falls where it leaves
-          const standing = float(1).toVar()
-          If(bone.not(), () => {
-            standing.assign(standingAt(tSkin, skinInside.mul(-2).add(1), along(false, skinJoint, false)))
-          })
-          hit(select(bone, tBone, tSkin), bone, bool(false), standing, boneJoint && skinJoint ? select(bone, boneJoint, skinJoint) : undefined)
-          If(bone, () => {
-            tBone.assign(beyond)
-          }).Else(() => {
-            tSkin.assign(beyond)
+        }).Else(() => {
+          crossedSkin.assign(tracesSkin.and(spent.not()).and(skinNext.notEqual(skinInside)))
+          const crossedBone = tracesBone.and(boneInside.equal(0)).and(boneNext.equal(1)).toVar()
+          If(crossedSkin.or(crossedBone), () => {
+            // A surface not crossed is placed beyond the step, so the other is the nearer
+            const beyond = tNext.add(stride).toVar()
+            const tSkin = beyond.toVar()
+            const tBone = beyond.toVar()
+            // The skin is read in the frame of whichever end of the step is inside it, and the bone at the step's end,
+            // since it's crossed only into
+            const surfaceFrame = pick(skinInside.equal(1), lastFrame, nextFrame)
+            If(crossedSkin, () => {
+              tSkin.assign(crossingOf(alongFrame(false, surfaceFrame, true), t, tNext, skinInside))
+            })
+            If(crossedBone, () => {
+              tBone.assign(crossingOf(alongFrame(true, nextFrame, true), t, tNext, boneInside))
+            })
+            Loop(2, () => {
+              If(done.or(min(tSkin, tBone).greaterThanEqual(beyond)), () => {
+                Break()
+              })
+              const bone = tBone.lessThanEqual(tSkin).toVar()
+              const hitFrame = pick(bone, nextFrame, surfaceFrame)
+              const tHit = select(bone, tBone, tSkin).toVar()
+              const rest = restOf(hitFrame, at(tHit)).toVar()
+              const tissue = tissueAt(hitFrame, rest)
+              // A crossing the cut decides is on a cut face, which lies flat, matte and whole
+              const cutFace = cutAt(rest).lessThan(select(bone, tissue.bone, tissue.skin)).toVar()
+              const standing = float(1).toVar()
+              If(bone.not().and(cutFace.not()), () => {
+                standing.assign(standingAt(tSkin, skinInside.mul(-2).add(1), alongFrame(false, surfaceFrame, false)))
+              })
+              // The way out in the scan: the cut's, the wall's where a parted wall is the skin there, or the field's
+              const restOutward = vec3(0).toVar()
+              If(cutFace, () => {
+                restOutward.assign(blended.cutField(rest).outward)
+              })
+                .ElseIf(bone.not().and(hitFrame.parted).and(tissue.measure.lessThan(tissue.coverage)), () => {
+                  restOutward.assign(blended.wallOutward(rest, hitFrame.side))
+                })
+                .Else(() => {
+                  restOutward.assign(outwardIn(bone, hitFrame, rest))
+                })
+              hit(tHit, bone, cutFace, standing, undefined, {
+                outward: posedOutward(hitFrame, restOutward),
+                rest,
+                restOutward,
+              })
+              If(bone, () => {
+                tBone.assign(beyond)
+              }).Else(() => {
+                tSkin.assign(beyond)
+              })
+            })
           })
         })
+        // Inside the bone, the step just taken is laid as the rigid and unposed traces lay it
+        If(tracesBone.and(boneNext.equal(1)).and(done.not()), () => {
+          const depth = boneValue.mul(tNext.sub(t)).div(voxelDepth).mul(boneCover)
+          const cover = exp(depth.negate()).oneMinus().toVar()
+          gathered.addAssign(boneShade.mul(cover.mul(transmittance)))
+          transmittance.mulAssign(cover.oneMinus())
+          done.assign(transmittance.lessThan(minTransmittance))
+        })
+        skinStood.assign(select(crossedSkin, abs(skinValue), max(skinStood, abs(skinValue))))
+        t.assign(tNext)
+        skinInside.assign(skinNext)
+        boneInside.assign(boneNext)
+        lastFrame.found.assign(nextFrame.found)
+        lastFrame.read.assign(nextFrame.read)
+        lastFrame.rows[0].assign(nextFrame.rows[0])
+        lastFrame.rows[1].assign(nextFrame.rows[1])
+        lastFrame.rows[2].assign(nextFrame.rows[2])
+        lastFrame.posed.assign(nextPoint)
+        lastFrame.side.assign(nextFrame.side)
+        lastFrame.parted.assign(nextFrame.parted)
+        lastFrame.measure.assign(nextFrame.measure)
+        lastFrame.slope.assign(nextFrame.slope)
+        lastFrame.still.assign(nextFrame.still)
+        first.assign(false)
       })
-      // Inside the bone, the step just taken is laid in the colour the bone was lit in where the ray entered it, by how
-      // far the density stands over the threshold at the step's end and by the step's length in voxels, as rays.ts has
-      // it on the CPU. Most of the 4 mm bone is a voxel thick or less and barely over the threshold, and counted once,
-      // at its surface, such bone is there or not by where a ray's steps happen to fall, so it blinks as the view
-      // turns; laid by how much of it the ray goes through, it shows the same from one view to the next
-      If(tracesBone.and(boneNext.equal(1)).and(done.not()), () => {
-        const depth = boneValue.mul(tNext.sub(t)).div(voxelDepth).mul(boneCover)
-        const cover = exp(depth.negate()).oneMinus().toVar()
-        gathered.addAssign(boneShade.mul(cover.mul(transmittance)))
-        transmittance.mulAssign(cover.oneMinus())
-        done.assign(transmittance.lessThan(minTransmittance))
+    } else {
+      // Where the ray enters the cut box inside a surface, the box's face is the hit: a cut face, bone before skin
+      sampleAt(tEnter, skinInside, boneInside, skinValue, boneValue)
+      const entryBone = boneInside.equal(1).toVar()
+      If(entryBone.or(skinInside.equal(1)), () => {
+        hit(tEnter, entryBone, bool(true), float(1), joints?.next)
       })
-      // What the skin's field has stood on the side the ray is now on: past a crossing, only this sample's worth
-      skinStood.assign(select(crossedSkin, abs(skinValue), max(skinStood, abs(skinValue))))
-      t.assign(tNext)
-      skinInside.assign(skinNext)
-      boneInside.assign(boneNext)
       joints?.last.assign(joints.next)
-    })
+
+      // Then step by step, each step ending at the exit at the latest, a crossing of either surface since the last
+      // sample is narrowed down and hit, the nearer first where both are crossed. The skin is crossed either way, into
+      // the body or out of it, until its Layers are laid; the bone only into it, where it's lit for the steps inside it
+      // to lay
+      const t = tEnter.toVar()
+      // A posed ray reads nothing past the last of its joints, once a step has taken it there
+      const end = ray ? min(tExit, ray.to).toVar() : tExit
+      Loop(maxSteps, () => {
+        If(done.or(t.greaterThanEqual(end)), () => {
+          Break()
+        })
+        // The finer step wherever a surface traced could lie within one, by the fields as last sampled
+        const nearSkin = tracesSkin.and(skinValue.add(skinIso).greaterThan(nothing)).and(skinValue.add(skinIso).lessThan(whole))
+        const nearBone = tracesBone.and(boneValue.add(boneThreshold).greaterThan(nothing))
+        const stride = select(nearSkin.or(nearBone), fineStep, stepLength).toVar()
+        const tNext = min(t.add(stride), tExit).toVar()
+        const skinNext = skinInside.toVar()
+        const boneNext = boneInside.toVar()
+        sampleAt(tNext, skinNext, boneNext, skinValue, boneValue)
+        const crossedSkin = tracesSkin.and(spent.not()).and(skinNext.notEqual(skinInside)).toVar()
+        const crossedBone = tracesBone.and(boneInside.equal(0)).and(boneNext.equal(1)).toVar()
+        // Posed, a surface is read in the frame of the joint on its inner side: the skin's, which a ray may cross either
+        // way, at whichever end of the step is inside it, and the bone's at the step's end, since it's crossed only into
+        const skinJoint = joints ? select(skinInside.equal(1), joints.last, joints.next).toVar() : undefined
+        const boneJoint = joints?.next
+        If(crossedSkin.or(crossedBone), () => {
+          // A surface not crossed is placed beyond the step, so the other is the nearer
+          const beyond = tNext.add(stride).toVar()
+          const tSkin = beyond.toVar()
+          const tBone = beyond.toVar()
+          If(crossedSkin, () => {
+            tSkin.assign(crossingOf(along(false, skinJoint, true), t, tNext, skinInside))
+          })
+          If(crossedBone, () => {
+            tBone.assign(crossingOf(along(true, boneJoint, true), t, tNext, boneInside))
+          })
+          // Both are hit in turn while the ray goes on, since the bone can lie within a step of the skin and the next
+          // step starts past them both. Each, once hit, is placed beyond the step too, so that it's hit once
+          Loop(2, () => {
+            If(done.or(min(tSkin, tBone).greaterThanEqual(beyond)), () => {
+              Break()
+            })
+            const bone = tBone.lessThanEqual(tSkin).toVar()
+            // The skin's field rises along the ray where it enters the body and falls where it leaves
+            const standing = float(1).toVar()
+            If(bone.not(), () => {
+              standing.assign(standingAt(tSkin, skinInside.mul(-2).add(1), along(false, skinJoint, false)))
+            })
+            hit(select(bone, tBone, tSkin), bone, bool(false), standing, boneJoint && skinJoint ? select(bone, boneJoint, skinJoint) : undefined)
+            If(bone, () => {
+              tBone.assign(beyond)
+            }).Else(() => {
+              tSkin.assign(beyond)
+            })
+          })
+        })
+        // Inside the bone, the step just taken is laid in the colour the bone was lit in where the ray entered it, by how
+        // far the density stands over the threshold at the step's end and by the step's length in voxels, as rays.ts has
+        // it on the CPU. Most of the 4 mm bone is a voxel thick or less and barely over the threshold, and counted once,
+        // at its surface, such bone is there or not by where a ray's steps happen to fall, so it blinks as the view
+        // turns; laid by how much of it the ray goes through, it shows the same from one view to the next
+        If(tracesBone.and(boneNext.equal(1)).and(done.not()), () => {
+          const depth = boneValue.mul(tNext.sub(t)).div(voxelDepth).mul(boneCover)
+          const cover = exp(depth.negate()).oneMinus().toVar()
+          gathered.addAssign(boneShade.mul(cover.mul(transmittance)))
+          transmittance.mulAssign(cover.oneMinus())
+          done.assign(transmittance.lessThan(minTransmittance))
+        })
+        // What the skin's field has stood on the side the ray is now on: past a crossing, only this sample's worth
+        skinStood.assign(select(crossedSkin, abs(skinValue), max(skinStood, abs(skinValue))))
+        t.assign(tNext)
+        skinInside.assign(skinNext)
+        boneInside.assign(boneNext)
+        joints?.last.assign(joints.next)
+      })
+
+    }
 
     If(hits.equal(0), () => {
       Discard()
@@ -618,10 +917,10 @@ export function raytrace(sampler: BodySampler, cue: DepthCue, posed?: PosedRead)
     stepLength.value = least * voxelShare
     fineStep.value = stepLength.value * bodyStride
     const across = (each: { min: Triple; max: Triple }) => Math.hypot(each.max[0] - each.min[0], each.max[1] - each.min[1], each.max[2] - each.min[2])
-    const diagonal = across(posed ? posed.bounds : box)
+    const diagonal = across(posed ? posed.bounds : blended ? blended.bounds : box)
     maxSteps.value = Math.ceil(diagonal / fineStep.value) + 2
     shadowStep.value = least * shadowStepVoxels
-    const gridDiagonal = across(posed ? posed.bounds : grid)
+    const gridDiagonal = across(posed ? posed.bounds : blended ? blended.bounds : grid)
     maxShadowSteps.value = Math.ceil(gridDiagonal / shadowStep.value) + 1
     voxelDepth.value = least
     faceTolerance.value = least * faceShare
@@ -646,6 +945,7 @@ export function raytrace(sampler: BodySampler, cue: DepthCue, posed?: PosedRead)
     setCuts(next) {
       box = next
       if (posed) posed.setCuts(next)
+      else if (blended) blended.setCuts(next)
       else {
         cutMin.value.fromArray(next.min)
         cutMax.value.fromArray(next.max)
@@ -664,7 +964,7 @@ export function raytrace(sampler: BodySampler, cue: DepthCue, posed?: PosedRead)
       lightView.value.set(Math.cos(elevation) * Math.sin(azimuth), Math.sin(elevation), Math.cos(elevation) * Math.cos(azimuth))
     },
     pose() {
-      if (posed?.pose()) fit()
+      if (posed?.pose() || blended?.pose()) fit()
     },
   }
 }

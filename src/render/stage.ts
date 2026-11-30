@@ -54,6 +54,8 @@ export interface Motion {
   joints: boolean
   handles: boolean
   offsets: Offsets
+  // Whether the styles that read the body point by point bend its flesh with the bones about it
+  bend: boolean
 }
 
 // The most a frame moves a motion on, in seconds, so that the first frame after a hidden tab doesn't jump it
@@ -98,7 +100,7 @@ function isSame(a: BodySource | null, b: BodySource | null) {
 export function createStage(renderer: WebGPURenderer, scene: Scene, camera: Camera, events: StyleEvents): Stage {
   const cue = createDepthCue()
   const compositor = createCompositor(renderer, scene, camera, cue)
-  const context = { renderer, camera, webgpu: isWebGPU(renderer), cue, events }
+  const context = { renderer, camera, webgpu: isWebGPU(renderer), cue, events, reads: { blended: true } }
   // The materials that take fog, the surface's, take the depth cue as the scene's
   scene.fogNode = cue.fog
 
@@ -195,8 +197,13 @@ export function createStage(renderer: WebGPURenderer, scene: Scene, camera: Came
     },
     setMotion(next) {
       if (next === motion) return
-      // Posing a body or letting it go remakes it; a new motion for it only plays on its bones
+      // Posing a body or letting it go remakes it, and reading it another way brings the styles up to date; a new motion
+      // for it only plays on its bones
       if ((next === null) !== (motion === null)) stale = true
+      if (next && next.bend !== context.reads.blended) {
+        context.reads.blended = next.bend
+        stale = true
+      }
       motion = next
     },
     render(seconds) {

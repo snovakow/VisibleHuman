@@ -1,5 +1,6 @@
 import { Vector3 } from 'three'
 import {
+  bool,
   Break,
   clamp,
   dot,
@@ -17,6 +18,7 @@ import {
   select,
   smoothstep,
   uniform,
+  vec2,
   vec3,
   vec4,
 } from 'three/tsl'
@@ -33,6 +35,7 @@ import {
 } from '../../../volume/density.ts'
 import type { Triple } from '../../../volume/format.ts'
 import { darkMax } from '../../../volume/segment.ts'
+import type { BlendedRead } from '../../body/blendedRead.ts'
 import type { PosedRead } from '../../body/posedRead.ts'
 import type { BodySampler } from '../../body/sampler.ts'
 import type { CutBox } from '../../cuts.ts'
@@ -124,9 +127,11 @@ export interface VolumeMarch {
   pose(): void
 }
 
-// The march of the body a sampler reads, darkened with depth by the cue, posed by the read where one is given, whose
-// sampler must read the coverage too, to tell apart two joints that claim one point
-export function volumeMarch(sampler: BodySampler, depthCue: DepthCue, posed?: PosedRead): VolumeMarch {
+// The march of the body a sampler reads, darkened with depth by the cue, posed by the rigid read or the blended one
+// where one is given, whose sampler must read the coverage too, to tell apart two parts that claim one point. Blended,
+// a step reads the scan where the blend of the joints about it carries it onto the step's point, the cuts acting there,
+// and its shading's slope, read about that point, is carried out to the posed scene by the blend's own slope
+export function volumeMarch(sampler: BodySampler, depthCue: DepthCue, posed?: PosedRead, blended?: BlendedRead): VolumeMarch {
   // A voxel's size along the scene's x, y and z, in millimetres, for the shading's differences
   const { voxel } = sampler
   const cutMin = uniform(new Vector3())
@@ -168,15 +173,18 @@ export function volumeMarch(sampler: BodySampler, depthCue: DepthCue, posed?: Po
   const shownTint = select(grey, vec3(1), tintNode)
 
   // A posed march clips its rays to the posed bounds and cues the depth across them
-  const rayCue = posed ? depthCue.within(posed.center, posed.half) : depthCue
-  const colorNode = rayQuad(posed ? posed.boundsMin : cutMin, posed ? posed.boundsMax : cutMax, ({ origin, direction, viewDir, tEnter, tExit }) => {
+  const rayCue = posed ? depthCue.within(posed.center, posed.half) : blended ? depthCue.within(blended.center, blended.half) : depthCue
+  const entryMin = posed ? posed.boundsMin : blended ? blended.boundsMin : cutMin
+  const entryMax = posed ? posed.boundsMax : blended ? blended.boundsMax : cutMax
+  const colorNode = rayQuad(entryMin, entryMax, ({ origin, direction, viewDir, tEnter, tExit }) => {
     const ray = posed?.ray(origin, direction, tEnter, tExit, true)
+    const blendedRay = blended?.ray(origin, direction, tEnter, tExit, (rest) => vec2(sampler.coverageAt(rest), 0))
     // The first step is offset by a share of a step from a hash of the pixel's place, which trades the bands that
     // equal steps draw for fine noise
     const offset = hash(screenCoordinate.y.mul(screenHashRow).add(screenCoordinate.x))
     const t = tEnter.add(stepLength.mul(offset)).toVar()
     // A posed ray reads nothing past the last of its joints
-    const end = (ray ? min(tExit, ray.to) : tExit).toVar()
+    const end = (ray ? min(tExit, ray.to) : blendedRay ? min(tExit, blendedRay.to) : tExit).toVar()
     const gathered = vec3(0).toVar()
     const transmittance = float(1).toVar()
     const most = float(0).toVar()
@@ -195,7 +203,28 @@ export function volumeMarch(sampler: BodySampler, depthCue: DepthCue, posed?: Po
       let texel: Node<'vec4'>
       let at: Node<'vec3'> = p
       let towardCamera: Node<'vec3'> = toCamera
-      if (posed && ray) {
+      // Blended, the slope's normal is carried out to the posed scene by the blend's slope at the step
+      let carry: ((normal: Node<'vec3'>) => Node<'vec3'>) | undefined
+      if (blended && blendedRay) {
+        texel = vec4(0).toVar()
+        const rest = vec3(0).toVar()
+        const rows = [vec3(0).toVar(), vec3(0).toVar(), vec3(0).toVar()] as const
+        const still = bool(true).toVar()
+        If(t.greaterThanEqual(blendedRay.from), () => {
+          const claim = blendedRay.step(p)
+          If(claim.found.and(blended.cutField(claim.read).distance.greaterThanEqual(0)), () => {
+            texel.assign(sampler.texelAt(claim.read))
+          })
+          rest.assign(claim.read)
+          rows[0].assign(claim.rows[0])
+          rows[1].assign(claim.rows[1])
+          rows[2].assign(claim.rows[2])
+          still.assign(claim.still)
+        })
+        at = rest
+        // Where the blend moves nothing the slope's normal is the posed one already, as Motion none reads it
+        carry = (normal) => select(still, normal, blended.posedNormal([rows[0], rows[1], rows[2]], normal))
+      } else if (posed && ray) {
         const claim = posed.claim(ray, t, p, (rest) => sampler.coverageAt(rest), true)
         texel = vec4(0).toVar()
         If(claim.found, () => {
@@ -232,7 +261,7 @@ export function volumeMarch(sampler: BodySampler, depthCue: DepthCue, posed?: Po
             const change = length(gradient).toVar()
             const slope = change.mul(0.5)
             const normal = gradient.negate().div(max(change, 1e-6))
-            const lit = mix(float(shadeAmbient), float(1), max(dot(normal, towardCamera), 0))
+            const lit = mix(float(shadeAmbient), float(1), max(dot(carry ? carry(normal) : normal, towardCamera), 0))
             color.mulAssign(mix(float(1), lit, clamp(slope.div(fullSlopePerVoxel), 0, 1)))
           })
           gathered.addAssign(color.mul(cue).mul(alpha.mul(transmittance)))
@@ -276,7 +305,7 @@ export function volumeMarch(sampler: BodySampler, depthCue: DepthCue, posed?: Po
   // stand, the cut box or the posed bounds: the diagonal of the box in steps, and one more for the first step's offset
   const fit = () => {
     stepLength.value = Math.min(...spacing) * voxelShare
-    const { min: low, max: high } = posed ? posed.bounds : box
+    const { min: low, max: high } = posed ? posed.bounds : blended ? blended.bounds : box
     const diagonal = Math.hypot(high[0] - low[0], high[1] - low[1], high[2] - low[2])
     maxSteps.value = Math.ceil(diagonal / stepLength.value) + 1
   }
@@ -297,6 +326,7 @@ export function volumeMarch(sampler: BodySampler, depthCue: DepthCue, posed?: Po
     setCuts(next) {
       box = next
       if (posed) posed.setCuts(next)
+      else if (blended) blended.setCuts(next)
       else {
         cutMin.value.fromArray(next.min)
         cutMax.value.fromArray(next.max)
@@ -308,7 +338,7 @@ export function volumeMarch(sampler: BodySampler, depthCue: DepthCue, posed?: Po
       fit()
     },
     pose() {
-      if (posed?.pose()) fit()
+      if (posed?.pose() || blended?.pose()) fit()
     },
   }
 }

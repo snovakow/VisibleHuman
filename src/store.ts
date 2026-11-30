@@ -106,6 +106,10 @@ interface State {
   // Whether the handles at the posed body's wrists and ankles are drawn, to pose him by dragging them
   showHandles: boolean
   setShowHandles: (visible: boolean) => void
+  // Whether the volume and the raytrace bend the posed body's flesh with the bones about it, rather than moving each
+  // point with the one joint its block of the scan follows most
+  bendFlesh: boolean
+  setBendFlesh: (bend: boolean) => void
   // What dragging the handles has laid over the motion, each turned joint's turn from what the motion holds, kept
   // across a change of motion, style or body and back until it's reset
   offsets: Offsets
@@ -537,6 +541,8 @@ export const useStore = create<State>()((set, get, api) => ({
   setShowJoints: (visible) => set((state) => (state.showJoints === visible ? state : { showJoints: visible })),
   showHandles: true,
   setShowHandles: (visible) => set((state) => (state.showHandles === visible ? state : { showHandles: visible })),
+  bendFlesh: true,
+  setBendFlesh: (bend) => set((state) => (state.bendFlesh === bend ? state : { bendFlesh: bend })),
   offsets: noOffsets,
   setOffsets: (offsets) => set((state) => (!hasOffsets(offsets) && !hasOffsets(state.offsets) ? state : { offsets })),
   resetOffsets: () => set((state) => (hasOffsets(state.offsets) ? { offsets: noOffsets } : state)),

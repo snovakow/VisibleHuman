@@ -57,9 +57,9 @@ function layersOf({ layers: weights, motionFiles: files }: StoreState): readonly
 // it hands the animator nothing
 let lastMotion: { from: readonly unknown[]; motion: Motion | null } | null = null
 function motionOf(state: StoreState): Motion | null {
-  const { motion, rig, motionFiles, volume, showJoints, showHandles, offsets, speed, playing, steps } = state
+  const { motion, rig, motionFiles, volume, showJoints, showHandles, offsets, speed, playing, steps, bendFlesh } = state
   const layers = layersOf(state)
-  const from = [motion, rig, motionFiles, volume?.axes, showJoints, showHandles, offsets, layers, speed, playing, steps]
+  const from = [motion, rig, motionFiles, volume?.axes, showJoints, showHandles, offsets, layers, speed, playing, steps, bendFlesh]
   if (lastMotion && lastMotion.from.every((value, n) => value === from[n])) return lastMotion.motion
   let clip: AnimationClip | null = null
   if (motion !== noMotion && rig && volume) {
@@ -68,7 +68,7 @@ function motionOf(state: StoreState): Motion | null {
     else if (file) clip = clipFor(motion, file)
     else if (lastMotion?.from[1] === rig) clip = lastMotion.motion?.clip ?? null
   }
-  const made = clip ? { clip, layers, speed, playing, steps, joints: showJoints, handles: showHandles, offsets } : null
+  const made = clip ? { clip, layers, speed, playing, steps, joints: showJoints, handles: showHandles, offsets, bend: bendFlesh } : null
   lastMotion = { from, motion: made }
   return made
 }

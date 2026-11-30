@@ -27,6 +27,9 @@ export interface StyleContext {
   webgpu: boolean
   cue: DepthCue
   events: StyleEvents
+  // How the styles that read the body point by point read it posed, as the stage was last handed: blended, the flesh
+  // bending with the bones about it, or rigid, each point moving with one joint
+  reads: { blended: boolean }
 }
 
 export interface StyleDrawing {
