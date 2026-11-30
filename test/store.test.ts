@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { useStore } from '../src/store.ts'
+import { styleBends, useStore } from '../src/store.ts'
 import { axesFromBytes, cellCount, cellIndex, writeVolume, type Triple, type Volume } from '../src/volume/format.ts'
 
 // The store's state as the panel drives it from one body and level to another: what's picked against what's drawn,
@@ -146,4 +146,19 @@ void test('a pick that changes nothing keeps both options objects, so nothing is
   state().setOptions({ opacity: options.opacity, style: options.style })
   assert.equal(state().options, options)
   assert.equal(state().picked, picked)
+})
+
+void test('Bend shows in the volume and the raytrace alone, and its pick is kept across a change of style and body and back', async () => {
+  assert.deepEqual(['splats', 'volume', 'raytrace', 'surface'].map(styleBends), [false, true, true, false])
+  await load('plain', null)
+  state().setOptions({ style: 'volume' })
+  assert.equal(state().bendFlesh, true)
+  state().setBendFlesh(false)
+  state().setOptions({ style: 'surface' })
+  await load('scanned', null)
+  await load('plain', null)
+  state().setOptions({ style: 'raytrace' })
+  assert.equal(state().bendFlesh, false)
+  state().setBendFlesh(true)
+  assert.equal(state().bendFlesh, true)
 })

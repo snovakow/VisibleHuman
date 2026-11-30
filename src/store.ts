@@ -107,7 +107,8 @@ interface State {
   showHandles: boolean
   setShowHandles: (visible: boolean) => void
   // Whether the volume and the raytrace bend the posed body's flesh with the bones about it, rather than moving each
-  // point with the one joint its block of the scan follows most
+  // point with the one joint its block of the scan follows most, which is many times faster: the Bend switch, kept
+  // across a change of motion, style or body and back
   bendFlesh: boolean
   setBendFlesh: (bend: boolean) => void
   // What dragging the handles has laid over the motion, each turned joint's turn from what the motion holds, kept
@@ -151,6 +152,10 @@ export const scanMotion = 'scan'
 // The styles that draw a body posed, all four; a style left out would draw it as it was scanned, whatever the motion
 const movingStyles: readonly Style[] = ['surface', 'splats', 'volume', 'raytrace']
 export const styleMoves = (style: unknown): boolean => movingStyles.some((each) => each === style)
+// The styles that read a posed body point by point, where Bend changes the picture: blended, its flesh bends with the
+// bones about it, and otherwise each point moves with one joint
+const bendingStyles: readonly Style[] = ['volume', 'raytrace']
+export const styleBends = (style: unknown): boolean => bendingStyles.some((each) => each === style)
 
 // Whether what the body is drawn in changes over time, so that playing it, its speed and a step change what's drawn:
 // a clip over time as the motion, or as a layer with a weight. A pose, as scanned among them, holds still

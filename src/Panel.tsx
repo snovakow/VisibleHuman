@@ -16,7 +16,7 @@ import {
 import { presetOptions, presets, type Preset } from './presets.ts'
 import { isStyle, styles } from './render/styles/styles.ts'
 import { openImportPicker } from './motion/import.ts'
-import { isDragged, isImported, levelKey, motionMoves, noMotion, scanMotion, styleMoves, useStore, type Status } from './store.ts'
+import { isDragged, isImported, levelKey, motionMoves, noMotion, scanMotion, styleBends, styleMoves, useStore, type Status } from './store.ts'
 import { levelOf } from './volume/levels.ts'
 
 const statusText: Record<Status, string> = { loading: 'Loading…', ready: 'Ready', failed: '' }
@@ -174,6 +174,7 @@ export function Panel({ renderer }: { renderer: string }) {
   const motion = useStore((s) => s.motion)
   const showJoints = useStore((s) => s.showJoints)
   const showHandles = useStore((s) => s.showHandles)
+  const bendFlesh = useStore((s) => s.bendFlesh)
   // Whether a drag has left anything over the motion, which Reset clears
   const dragged = useStore(isDragged)
   const motions = useStore((s) => s.motions)
@@ -405,6 +406,18 @@ export function Panel({ renderer }: { renderer: string }) {
           ...buttonRow([{ label: 'Step', onClick: () => useStore.getState().step() }]),
           render: (get) => moving(get) && get('Motion.play') === false,
         },
+        // Whether the volume and the raytrace bend his flesh with the bones about it, or move each point with the one
+        // joint it follows most, which is many times faster; shown in those two styles alone, where it changes the picture
+        bend: {
+          label: 'Bend',
+          value: useStore.getState().bendFlesh,
+          transient: false,
+          render: (get) => posing(get) && styleBends(get(stylePath)),
+          onChange: (picked: unknown, _path: string, context: ChangeContext) => {
+            if (context.initial || !context.fromPanel || typeof picked !== 'boolean') return
+            useStore.getState().setBendFlesh(picked)
+          },
+        },
         joints: {
           label: 'Joints',
           value: useStore.getState().showJoints,
@@ -522,8 +535,8 @@ export function Panel({ renderer }: { renderer: string }) {
   // The motion as the store has it, after leva has taken each rebuilt list: a motion the library turned out not to
   // have goes back to none
   useEffect(() => {
-    set({ motion, joints: showJoints, handles: showHandles, play: playing, speed })
-  }, [set, motion, showJoints, showHandles, playing, speed])
+    set({ motion, bend: bendFlesh, joints: showJoints, handles: showHandles, play: playing, speed })
+  }, [set, motion, bendFlesh, showJoints, showHandles, playing, speed])
   // The layers' weights, set by their paths, as set knows by name only the controls the panel names
   useEffect(() => {
     if (layerEntries.length > 0) levaStore.set(Object.fromEntries(layerEntries.map((entry) => [layerPath(entry.id), layers[entry.id] ?? 0])), false)
