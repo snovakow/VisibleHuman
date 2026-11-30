@@ -189,10 +189,13 @@ export function createBlendedRead(): BlendedRead {
   let bound: { body: Body; file: RigFile; sources: LatticeSources; cellStep: number } | null = null
   let settledTurns = -1
 
+  // The lattice goes from the GPU with the binding, and is sent again when a pose next bakes it: the read outlives
+  // the pose, kept by its style for the next one, and would otherwise hold the lattice there with nothing posed
   const unbind = () => {
     if (!bound) return
     bound.body.posed?.textures.release('own')
     bound.body.posed?.textures.release('across')
+    latticeTexture.dispose()
     bound = null
   }
 
