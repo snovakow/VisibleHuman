@@ -1,5 +1,5 @@
 import { Data3DTexture, Matrix4, NearestFilter, NoColorSpace, RGBAFormat, UnsignedByteType, Vector3 } from 'three'
-import { abs, all, bool, Break, clamp, cross, dot, float, floor, If, int, ivec3, ivec4, length, Loop, max, min, mix, select, step, texture3D, uniform, uniformArray, vec2, vec3, vec4 } from 'three/tsl'
+import { abs, all, bool, Break, clamp, Continue, cross, dot, float, floor, If, int, ivec3, ivec4, length, Loop, max, min, mix, select, step, texture3D, uniform, uniformArray, vec2, vec3, vec4 } from 'three/tsl'
 import type { Node, UniformNode } from 'three/webgpu'
 import { noOwnerChain } from '../../rig/owners.ts'
 import { jointNames } from '../../rig/rig.ts'
@@ -36,8 +36,9 @@ import { emptyTexture } from './textures.ts'
 // sampler. A point of the posed scene came from where the blend of the eight rig cells about a point of the scan, by
 // the shares they give, carries that point onto it; along each pixel's ray the read finds that point by Newton's
 // method with the slope the same eight cells give, starting each step from the last step's answer, or, where the ray
-// meets a part of the body afresh, from the lattice of the inverse baked for the pose. src/render/blendedRays.ts is its
-// twin on the CPU, where the tests prove it and which says why each piece is as it is; this holds the same in TSL.
+// meets a part of the body afresh, from the lattice of the inverse baked for the pose; a solve follows the flesh into
+// whichever chain's it is, and goes on through a stretch the blend has folded over itself. src/render/blendedRays.ts is
+// its twin on the CPU, where the tests prove it and which says why each piece is as it is; this holds the same in TSL.
 // The rigid read beside it, src/render/body/posedRead.ts, still reads every shadow, and its joints' boxes, grown by how
 // far the blend carries each joint's flesh, bound the stretch of a ray the blended read looks along
 
@@ -64,13 +65,18 @@ export interface BlendClaim {
 
 // What a gather of the eight rig cells about a point of the scan finds, for a side's flesh: whether any of them is in
 // the body's reach; where the blend carries the point; the inverse of the blend's slope there, row by row, and the
-// joints' turns summed by their shares, column by column; whether every joint is still; and whether the side's wall has
-// parted there, with the side's measure of it and its slope
+// joints' turns summed by their shares, column by column; whether the slope is turned inside out, as where the blend has
+// folded the flesh over itself; whether every joint is still; whether the flesh is foreign to the side, another chain's
+// with no wall to the side recorded there, and that chain; and whether the side's wall has parted there, with the side's
+// measure of it and its slope
 interface Gathering {
   found: Node<'bool'>
   posed: Node<'vec3'>
   rows: BlendClaim['rows']
   turn: BlendClaim['turn']
+  flipped: Node<'bool'>
+  foreign: Node<'bool'>
+  nearChain: Node<'int'>
   still: Node<'bool'>
   parted: Node<'bool'>
   measure: Node<'float'>
@@ -139,9 +145,6 @@ const farFromCuts = 1e6
 const sourcesOf = new WeakMap<RigFile, { volume: Body['volume']; half: Triple; center: Triple; sources: LatticeSources }>()
 // How much coverage makes the body, as a byte, as the skin's isolevel
 const bodyByte = 128
-// How much nearer than it has come a step must bring the point, from a start in the lattice, for the solve to go on after
-// three that don't
-const stalled = 0.9
 
 export function createBlendedRead(): BlendedRead {
   const rigid = createPosedRead()
@@ -272,6 +275,7 @@ export function createBlendedRead(): BlendedRead {
         const gTurn0 = vec3(0).toVar()
         const gTurn1 = vec3(0).toVar()
         const gTurn2 = vec3(0).toVar()
+        const gFlipped = bool(false).toVar()
         const gStill = bool(false).toVar()
         const gParted = bool(false).toVar()
         const gMeasure = float(0).toVar()
@@ -497,6 +501,7 @@ export function createBlendedRead(): BlendedRead {
           gRow0.assign(r0.mul(inverse))
           gRow1.assign(cross(c2, c0).mul(inverse))
           gRow2.assign(cross(c0, c1).mul(inverse))
+          gFlipped.assign(det.lessThan(0))
           // The joints' turns by their shares alone, which carry a normal
           gTurn0.assign(turn0.div(total))
           gTurn1.assign(turn1.div(total))
@@ -532,51 +537,64 @@ export function createBlendedRead(): BlendedRead {
               gParted.assign(length(beside.sub(blended)).greaterThan(partedBy))
             })
         })
-        return { found: gFound, posed: gPosed, rows: [gRow0, gRow1, gRow2], turn: [gTurn0, gTurn1, gTurn2], still: gStill, parted: gParted, measure: gMeasure, slope: gSlope }
+        return {
+          found: gFound,
+          posed: gPosed,
+          rows: [gRow0, gRow1, gRow2],
+          turn: [gTurn0, gTurn1, gTurn2],
+          flipped: gFlipped,
+          foreign: nearChain.notEqual(noCode).and(nearChain.notEqual(side)).and(nearOther.notEqual(side)),
+          nearChain,
+          still: gStill,
+          parted: gParted,
+          measure: gMeasure,
+          slope: gSlope,
+        }
       }
 
       // Newton's steps toward the point of the scan a side's blend carries onto a posed point
       const at = vec3(0).toVar()
       // Where a start stopped short, with its last gather in the flesh, the point it would go on from
       const resumable = bool(false).toVar()
-      // What's made of the gather that settles a solve is made there, in the solve's own loop, where its findings are
+      // What's made of the gather that settles a solve is made there, in the solve's own loop, where its findings are.
+      // The side is the solve's to change: flesh foreign to it is gathered again as the chain's it is, and the answer
+      // is that chain's
       const solve = (
         point: Node<'vec3'>,
         start: Node<'vec3'>,
-        side: Node<'int'>,
+        side: Node<'int'> & { assign(value: Node<'int'>): unknown },
         gathers: Node<'int'>,
-        stall: Node<'bool'>,
         resumes: Node<'bool'>,
         settled: (gathering: Gathering) => void,
       ) => {
         solved.assign(false)
         resumable.assign(false)
         at.assign(start)
-        const nearestMiss = float(1e9).toVar()
-        const failing = int(0).toVar()
         Loop({ start: int(0), end: gathers, type: 'int', condition: '<' }, ({ i: n }) => {
           const gathering = gatherAt(at, side)
           If(gathering.found.not(), () => {
             Break()
           })
+          const last = n.equal(gathers.sub(1)).toVar()
+          If(gathering.foreign, () => {
+            side.assign(gathering.nearChain)
+            resumable.assign(last)
+            Continue()
+          })
           const residual = point.sub(gathering.posed).toVar()
           const miss = length(residual).toVar()
           // Within the finer tolerance, or within the coarser where the budget is spent and no start follows
-          If(miss.lessThan(refineTolerance).or(miss.lessThan(blendTolerance).and(n.equal(gathers.sub(1))).and(resumes.not())), () => {
+          If(miss.lessThan(refineTolerance).or(miss.lessThan(blendTolerance).and(last).and(resumes.not())), () => {
             solved.assign(true)
             settled(gathering)
             Break()
           })
-          failing.assign(select(miss.greaterThan(nearestMiss.mul(stalled)), failing.add(1), int(0)))
-          If(stall.and(failing.equal(3)), () => {
-            Break()
-          })
-          nearestMiss.assign(min(nearestMiss, miss))
+          // Newton's step, turned about where the slope is turned inside out, to go on through a fold to the flesh
+          // beyond it
           const [row0, row1, row2] = gathering.rows
-          at.addAssign(held(vec3(dot(row0, residual), dot(row1, residual), dot(row2, residual)), cellStep))
-          If(n.equal(gathers.sub(1)), () => {
-            resumable.assign(true)
-          })
+          const newton = held(vec3(dot(row0, residual), dot(row1, residual), dot(row2, residual)), cellStep)
+          at.addAssign(select(gathering.flipped, newton.negate(), newton))
+          resumable.assign(last)
         })
       }
 
@@ -647,6 +665,7 @@ export function createBlendedRead(): BlendedRead {
             // flesh of its side
             const goOn = bool(false).toVar()
             const goOnFrom = vec3(0).toVar()
+            const goOnSide = int(0).toVar()
             Loop(4, ({ i: attempt }) => {
               const tried = bool(false).toVar()
               const start = vec3(0).toVar()
@@ -665,7 +684,7 @@ export function createBlendedRead(): BlendedRead {
                   If(goOn, () => {
                     tried.assign(true)
                     start.assign(goOnFrom)
-                    side.assign(claimSide)
+                    side.assign(goOnSide)
                     gathers.assign(resumedGathers)
                   })
                 })
@@ -682,7 +701,7 @@ export function createBlendedRead(): BlendedRead {
                 })
               })
               If(tried, () => {
-                solve(point, start, side, gathers, attempt.greaterThan(1), attempt.equal(0), (gathering) => {
+                solve(point, start, side, gathers, attempt.equal(0), (gathering) => {
                   // Where the blend moves nothing, it's read at the posed point itself, so the scan's pose reads just where
                   // Motion none does
                   const read = select(gathering.still, point, at).toVar()
@@ -707,6 +726,7 @@ export function createBlendedRead(): BlendedRead {
                 If(attempt.equal(0).and(solved.not()).and(resumable), () => {
                   goOn.assign(true)
                   goOnFrom.assign(at)
+                  goOnSide.assign(side)
                 })
               })
             })

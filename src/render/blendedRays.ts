@@ -20,8 +20,10 @@ import { sceneToCell, slab } from './rays.ts'
 // sitting, by his thighs; 78 mm at his shoulders in arms out), far more than a few steps a cell long make up. Each
 // answer reads the scan as the flesh of one chain, its side: across a wall the cells there give the joints of the
 // side's flesh beside it, and where the wall's two sides have parted, the side's flesh ends at the wall, so the far
-// side's is found afresh. Where two answers are flesh at one place, the one where the body's coverage is the greater is
-// read, as the rigid read decides. src/render/body/blendedRead.ts holds the same in TSL, so that what the tests prove
+// side's is found afresh; and flesh of another chain with no wall between is read as that chain's own. Where the blend
+// folds the flesh over itself, as about a shoulder with the arm raised, the steps go on through the fold to the flesh
+// beyond. Where two answers are flesh at one place, the one where the body's coverage is the greater is read, as the
+// rigid read decides. src/render/body/blendedRead.ts holds the same in TSL, so that what the tests prove
 // here is what the shaders do
 
 // The most joints a gather sums before it keeps the greatest: the male's cubes of eight cells name at most seven
@@ -34,15 +36,18 @@ export const blendTolerance = 0.5
 // millimetre of where it came from
 export const refineTolerance = 0.1
 // How many gathers a start may take: one carried on from the last step along the ray, whose step along the ray it
-// all but settles; a few more from where that one stopped, where the flesh bends too fast for one; and a few from the
-// lattice, whose start may lie a lattice cell off, and more where the slope changes sharply from one cell to the next,
-// as about a stretched armpit, where the steps swing past the point before they close on it. A start from the lattice
-// stops once three steps in a row fail to bring the point nearer by a tenth than it has come, as they do where no flesh
-// is there to find, at the edge of the body's reach; two may, about such an armpit
+// all but settles; more from where that one stopped, where the flesh bends too fast for one or the blend has folded it
+// over itself, since the flesh beyond a fold lies up to a few cells on through the folded stretch; and more from the
+// lattice, whose start may lie a lattice cell off. Neither stops early for failing to come nearer: about a raised
+// shoulder the slope changes so from one cube of cells to the next, turning inside out and back within a centimetre,
+// that the steps swing far past the point, and through a fold away from it, before they close on it. Measured on the
+// male in arms out, close by his shoulders at the fallback's whole-voxel step, against a search of every side from
+// every joint and every seed about: with three gathers on from a start carried, and ten from the lattice given up after
+// three that came no nearer, 4.6 to 4.9 % of the rays that meet him lost flesh for a step; with these, and the fold
+// crossed, 1.1 to 1.6 %, for two to four hundredths more fetches a step
 export const warmGathers = 1
-export const resumedGathers = 3
-export const coldGathers = 10
-const stalled = 0.9
+export const resumedGathers = 8
+export const coldGathers = 14
 // How far apart, in millimetres, the two sides of a wall must have moved before the wall is a face, as the posed
 // surface hides a wall face until its two skinnings part by more than this
 export const partedBy = 0.5
@@ -115,11 +120,13 @@ export function blendPose(matrices: readonly Matrix4[], into?: BlendPose): Blend
 // shares, which make a whole, as skinningAtSource gives them; the point the blend carries it to, the blend's slope
 // there and its inverse, row by row, and the joints' turns summed by their shares, which is the slope less what the
 // shares' own slopes add, and what carries a surface's normal out to the posed scene, as the surface's skinning carries
-// its own; whether every joint kept is still, so that the blend moves nothing; the nearest
+// its own, with the slope's determinant, below zero where the blend has folded the flesh over itself; whether every
+// joint kept is still, so that the blend moves nothing; the nearest
 // cell's chain and the chain across its wall; the side's measure of the wall there, as sideMeasure gives it from the
 // wall field filtered among the cells that record the nearest's pair, from 0 to 255, and its slope in the scene; and,
 // where the nearest records a wall the side is party to, whether the wall's two sides have parted there, by where the
-// far side's flesh beside the point is carried. And the fetches it made
+// far side's flesh beside the point is carried; whether the flesh there is foreign to the side, another chain's with
+// no wall between it and the side recorded there. And the fetches it made
 export interface Gathered {
   found: boolean
   count: number
@@ -129,9 +136,11 @@ export interface Gathered {
   slope: Float64Array
   inverse: Float64Array
   turn: Float64Array
+  det: number
   still: boolean
   nearChain: number
   nearOther: number
+  foreign: boolean
   measure: number
   measureSlope: Vector3
   walled: boolean
@@ -149,9 +158,11 @@ export function createGathered(): Gathered {
     slope: new Float64Array(9),
     inverse: new Float64Array(9),
     turn: new Float64Array(9),
+    det: 0,
     still: false,
     nearChain: noCode,
     nearOther: noCode,
+    foreign: false,
     measure: 0,
     measureSlope: new Vector3(),
     walled: false,
@@ -207,6 +218,7 @@ export function gather(cells: BlendCells, pose: BlendPose, rest: Vector3, side: 
   out.nearChain = nearestCell < 0 ? noCode : own[nearestCell * 4] >> 5
   out.nearOther = nearestCell < 0 ? noCode : own[nearestCell * 4 + 1] >> 5
   const { nearChain, nearOther } = out
+  out.foreign = nearChain !== noCode && nearChain !== side && nearOther !== side
   // The wall is the side's only where the nearest records one with the side as party to it
   const walled = nearChain !== noCode && nearOther !== noCode && (nearChain === side || nearOther === side)
   const pair = walled ? pairOf(nearChain, nearOther) : -1
@@ -359,7 +371,7 @@ export function gather(cells: BlendCells, pose: BlendPose, rest: Vector3, side: 
     slope[8] += dz * az
   }
   for (let n = 0; n < 9; n++) slope[n] += turn[n]
-  invert3(slope, out.inverse)
+  out.det = invert3(slope, out.inverse)
 
   // The side's measure of the wall, from the wall field among the cells that record the nearest's pair, and whether
   // the wall has parted: the far side's flesh beside the point, as the nearest cell skins it, its own where it is the
@@ -403,7 +415,7 @@ export function gather(cells: BlendCells, pose: BlendPose, rest: Vector3, side: 
   return true
 }
 
-// A 3 × 3 matrix's inverse, row by row, by its cofactors; nothing where it has none
+// A 3 × 3 matrix's inverse, row by row, by its cofactors, nothing where it has none; and its determinant
 function invert3(m: Float64Array, into: Float64Array) {
   const c00 = m[4] * m[8] - m[5] * m[7]
   const c01 = m[5] * m[6] - m[3] * m[8]
@@ -411,7 +423,7 @@ function invert3(m: Float64Array, into: Float64Array) {
   const det = m[0] * c00 + m[1] * c01 + m[2] * c02
   if (Math.abs(det) < 1e-12) {
     into.fill(0)
-    return
+    return det
   }
   const s = 1 / det
   into[0] = c00 * s
@@ -423,6 +435,7 @@ function invert3(m: Float64Array, into: Float64Array) {
   into[6] = c02 * s
   into[7] = (m[1] * m[6] - m[0] * m[7]) * s
   into[8] = (m[0] * m[4] - m[1] * m[3]) * s
+  return det
 }
 
 // An answer: the point of the scan last gathered, where its blend carries it, the inverse of its slope there and the
@@ -515,31 +528,39 @@ export function carryNormal(turn: Float64Array, normal: Vector3, into: Vector3) 
 }
 
 // Newton's steps from a start toward the point of the scan a side's blend carries onto a posed point, at most so many
-// gathers, stopping where a step fails to bring the point nearer where asked; the answer where one comes within the
-// tolerance. The fetches made are added to the count given, and where it stops short the point it would go on from is
-// left in resume, and none where its last gather found no flesh
+// gathers; the answer where one comes within the tolerance, of the side the flesh it ends in is of. Two things turn
+// the steps from Newton's own. Flesh foreign to the side is gathered again as the chain's it is: read as the side's,
+// the cells about it that do record a wall to the side would give the side's joints for flesh that isn't the side's, a
+// blend of two parts of the body that no flesh follows, and where an arm is raised from the chest such a blend lays a
+// sheet of flesh across the gap between them. And where the blend has folded the flesh over itself the slope is turned
+// inside out, and Newton's step leads back to the fold it came from: turned about, it goes on through the folded
+// stretch to the flesh beyond, which is where a ray that has followed the flesh up to a fold must look for it next.
+// The fetches made are added to the count given, and where it stops short the point it would go on from is left in
+// resume with its side, and none where its last gather found no flesh
 export function solve(
   cells: BlendCells,
   pose: BlendPose,
   posed: Vector3,
   start: Vector3,
-  side: number,
+  startSide: number,
   gathers: number,
   out: Answer,
   counts: { fetches: number },
-  stall = false,
-  resume?: { valid: boolean; point: Vector3 },
+  resume?: { valid: boolean; point: Vector3; side: number },
 ): boolean {
   at.copy(start)
   out.valid = false
   if (resume) resume.valid = false
-  let nearest = Infinity
-  let failing = 0
+  let side = startSide
   for (let n = 0; n < gathers; n++) {
     gathered.fetches = 0
     const found = gather(cells, pose, at, side, gathered)
     counts.fetches += gathered.fetches
     if (!found) return false
+    if (gathered.foreign) {
+      side = gathered.nearChain
+      continue
+    }
     residual.copy(posed).sub(gathered.posed)
     const miss = residual.length()
     // Within the finer tolerance, or within the coarser where the budget is spent and no start follows
@@ -547,15 +568,14 @@ export function solve(
       settleAnswer(posed, side, out)
       return true
     }
-    if (miss > nearest * stalled) failing++
-    else failing = 0
-    if (stall && failing === 3) return false
-    nearest = Math.min(nearest, miss)
-    at.add(stepToward(gathered.inverse, residual, cells.cellStep, step))
+    stepToward(gathered.inverse, residual, cells.cellStep, step)
+    if (gathered.det < 0) step.negate()
+    at.add(step)
   }
   if (resume) {
     resume.valid = true
     resume.point.copy(at)
+    resume.side = side
   }
   return false
 }
@@ -814,13 +834,13 @@ const tried = createAnswer()
 const kept = createAnswer()
 const startPoint = new Vector3()
 const counted = { fetches: 0 }
-const resumed = { valid: false, point: new Vector3() }
+const resumed = { valid: false, point: new Vector3(), side: 0 }
 
 // What a step of a ray reads at a posed point: the answer whose side it is and whose coverage, read by the function
 // given at its point, is the greatest, or none, into out. The step first carries on from the last step's answer, and
-// that's read where it's its side's and in the body; where that start stops short, it goes on from there a few
-// gathers more; and otherwise each of the lattice's two seeds, of a side other than that answer's, is solved for, and
-// the answer that's its side's with the most coverage is read
+// that's read where it's its side's and in the body; where that start stops short, it goes on from there, as the side
+// it stopped as, some gathers more; and otherwise each of the lattice's two seeds, of a side other than that answer's,
+// is solved for, and the answer that's its side's with the most coverage is read
 export function readStep(
   cells: BlendCells,
   pose: BlendPose,
@@ -874,19 +894,18 @@ export function readStep(
     counted.fetches = 0
     residual.copy(posed).sub(ray.lastPoint)
     startPoint.copy(track.read).add(stepToward(track.inverse, residual, cells.cellStep, step))
-    const found = solve(cells, pose, posed, startPoint, track.side, warmGathers, tried, counted, false, resumed)
+    const found = solve(cells, pose, posed, startPoint, track.side, warmGathers, tried, counted, resumed)
     ray.fetches += counted.fetches
     ray.warmStarts++
     ray.warmFetches += counted.fetches
     if (counted.fetches > ray.warmMost) ray.warmMost = counted.fetches
-    if (found) consider(track.side, false)
+    if (found) consider(tried.side, false)
     else if (resumed.valid) {
       counted.fetches = 0
       startPoint.copy(resumed.point)
-      const side = track.side
-      const goneOn = solve(cells, pose, posed, startPoint, side, resumedGathers, tried, counted)
+      const goneOn = solve(cells, pose, posed, startPoint, resumed.side, resumedGathers, tried, counted)
       ray.fetches += counted.fetches
-      if (goneOn) consider(side, false)
+      if (goneOn) consider(tried.side, false)
     }
   }
   // Each seed is tried only while no answer yet read is the body
@@ -903,9 +922,9 @@ export function readStep(
       const [nx, ny] = cells.size
       startPoint.set(seed % nx, Math.floor(seed / nx) % ny, Math.floor(seed / (nx * ny))).applyMatrix4(cells.fromCell)
       counted.fetches = 0
-      const found = solve(cells, pose, posed, startPoint, side, coldGathers, tried, counted, true)
+      const found = solve(cells, pose, posed, startPoint, side, coldGathers, tried, counted)
       ray.fetches += counted.fetches
-      if (found) consider(side, true)
+      if (found) consider(tried.side, true)
     }
   }
   if (!carriedOn) track.valid = false

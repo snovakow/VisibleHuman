@@ -130,12 +130,6 @@ const smoothingOffsets = [-0.5, 0.5]
 // A shadow's ray is tested against the joints' boxes as far as this, in millimetres, which no body reaches across
 const shadowReach = 1e5
 
-// How far along a ray, in millimetres, a blended read that finds nothing is carried on from the last one found: two of
-// the rig's 4 mm cells. Measured on the male in arms out, close by his left shoulder, at the fallback's whole-voxel
-// step: about one ray in thirty lost the flesh there for a step or a few, and of the steps carried that the last frame
-// still holds inside, four in five lie in flesh by the reference inverse, the rest in voids the fold opens in it
-const carryReach = 8
-
 // The traces as the shader's integers. The brain is traced as the bone is, alone: its surface is the same field's,
 // the texture's fourth channel, which holds the MRI then and is judged against the MRI threshold
 export const traceIndex: Record<Trace, number> = { skin: 0, bone: 1, both: 2, brain: 1 }
@@ -552,25 +546,17 @@ export function raytrace(sampler: BodySampler, cue: DepthCue, posed?: PosedRead,
     }
 
     if (blended && blendedRay) {
-      // Blended, the read of each step's point, which is the read's own claim, and of the step before it: where in the
-      // scan it read, the blend's slope's inverse there, the posed point, its side and that side's wall there. The
-      // surface a crossing or a hit is on is one of the two, picked where it's read rather than copied, since every
-      // value a pixel's shader keeps at once costs it on a GPU with few registers
+      // Blended, the read of each step's point, which is the read's own claim, read where it stands, and of the step
+      // before it, a copy: where in the scan it read, the blend's slope's inverse and the joints' turns there, the
+      // posed point, its side and that side's wall there. The surface a crossing or a hit is on is one of the two,
+      // picked where it's read rather than copied, since every value a pixel's shader keeps at once costs it on a GPU
+      // with few registers. A step the read finds nothing at is nothing: where the blend folds the flesh, as about a
+      // shoulder with the arm raised, the read goes on through the fold itself, and a frame carried on past where its
+      // flesh was lost drew specks in the air beside the skin
       type Frame = Pick<BlendClaim, 'found' | 'read' | 'rows' | 'turn' | 'posed' | 'side' | 'parted' | 'measure' | 'slope' | 'still'>
       const t = tEnter.toVar()
+      const nextFrame: Frame = blendedRay.claim
       const lastFrame = {
-        found: bool(false).toVar(),
-        read: vec3(0).toVar(),
-        rows: [vec3(0).toVar(), vec3(0).toVar(), vec3(0).toVar()] as const,
-        turn: [vec3(0).toVar(), vec3(0).toVar(), vec3(0).toVar()] as const,
-        posed: vec3(0).toVar(),
-        side: int(0).toVar(),
-        parted: bool(false).toVar(),
-        measure: float(0).toVar(),
-        slope: vec3(0).toVar(),
-        still: bool(false).toVar(),
-      }
-      const nextFrame = {
         found: bool(false).toVar(),
         read: vec3(0).toVar(),
         rows: [vec3(0).toVar(), vec3(0).toVar(), vec3(0).toVar()] as const,
@@ -653,8 +639,6 @@ export function raytrace(sampler: BodySampler, cue: DepthCue, posed?: PosedRead,
       // A posed ray reads nothing past the last of its joints' boxes, grown by how far the blend carries their flesh
       const end = min(tExit, blendedRay.to).toVar()
       const first = bool(true).toVar()
-      // Where along the ray the read last found an answer
-      const foundAt = float(-shadowReach).toVar()
       Loop(maxSteps.add(1), () => {
         If(done.or(t.greaterThan(end)).or(first.not().and(t.greaterThanEqual(end))), () => {
           Break()
@@ -665,57 +649,13 @@ export function raytrace(sampler: BodySampler, cue: DepthCue, posed?: PosedRead,
         const tNext = min(t.add(stride), tExit).toVar()
         // One read of the blend a step, and the fields at the point it reads; the cuts act there, in the scan
         const reading = tNext.greaterThanEqual(blendedRay.from).toVar()
-        // The step's point, held, as the claim's frame reads it after the block that reads it
+        // The step's point, held, for the frame the step leaves behind it
         const nextPoint = at(tNext).toVar()
-        const fields = vec2(0).toVar()
+        // A step before the stretch reads nothing, and the claim, not yet made, holds nothing
         If(reading, () => {
           blendedRay.step(nextPoint)
-          const { claim } = blendedRay
-          nextFrame.found.assign(claim.found)
-          nextFrame.read.assign(claim.read)
-          nextFrame.rows[0].assign(claim.rows[0])
-          nextFrame.rows[1].assign(claim.rows[1])
-          nextFrame.rows[2].assign(claim.rows[2])
-          nextFrame.turn[0].assign(claim.turn[0])
-          nextFrame.turn[1].assign(claim.turn[1])
-          nextFrame.turn[2].assign(claim.turn[2])
-          nextFrame.posed.assign(claim.posed)
-          nextFrame.side.assign(claim.side)
-          nextFrame.parted.assign(claim.parted)
-          nextFrame.measure.assign(claim.measure)
-          nextFrame.slope.assign(claim.slope)
-          nextFrame.still.assign(claim.still)
-          fields.assign(claim.fields)
         })
-        // A step before the stretch reads nothing
-        If(reading.not(), () => {
-          nextFrame.found.assign(false)
-        })
-        // A read that finds nothing soon after one that found the body is read through the last frame, carried on by its
-        // slope. Where the blend folds the flesh, as about a shoulder with the arm raised, a step can leave the sheet of
-        // flesh the last one read for one the read can't find, and the ray would leave the skin there and meet it again
-        // a step on, at a face inside the flesh; carried, the last frame's own field says whether the flesh goes on or
-        // ends, and where it ends the crossing is found there as any other
-        If(nextFrame.found, () => {
-          foundAt.assign(tNext)
-        }).ElseIf(reading.and(lastFrame.found).and(tNext.sub(foundAt).lessThanEqual(carryReach)), () => {
-          const rest = restOf(lastFrame, nextPoint).toVar()
-          nextFrame.found.assign(true)
-          nextFrame.read.assign(rest)
-          nextFrame.rows[0].assign(lastFrame.rows[0])
-          nextFrame.rows[1].assign(lastFrame.rows[1])
-          nextFrame.rows[2].assign(lastFrame.rows[2])
-          nextFrame.turn[0].assign(lastFrame.turn[0])
-          nextFrame.turn[1].assign(lastFrame.turn[1])
-          nextFrame.turn[2].assign(lastFrame.turn[2])
-          nextFrame.posed.assign(nextPoint)
-          nextFrame.side.assign(lastFrame.side)
-          nextFrame.parted.assign(lastFrame.parted)
-          nextFrame.measure.assign(blended.measureNear(lastFrame, rest))
-          nextFrame.slope.assign(lastFrame.slope)
-          nextFrame.still.assign(lastFrame.still)
-          fields.assign(sampler.fieldsAt(rest))
-        })
+        const fields = blendedRay.claim.fields
         const skinHere = float(0).sub(skinIso).toVar()
         const boneHere = boneThreshold.negate().toVar()
         const cutHere = float(1).toVar()

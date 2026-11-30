@@ -2,7 +2,8 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import { gunzipSync } from 'node:zlib'
-import { Euler, Matrix3, Matrix4, Quaternion, Vector3 } from 'three'
+import { Euler, Matrix3, Matrix4, PerspectiveCamera, Quaternion, Vector3 } from 'three'
+import { readAnglePose, rotationsOfAngles } from '../src/motion/angles.ts'
 import {
   bakeLattice,
   blendCells,
@@ -22,12 +23,14 @@ import {
   latticeTexels,
   packLattice,
   readStep,
+  solve,
   warmGathers,
   type BlendPose,
+  type Gathered,
   type Lattice,
 } from '../src/render/blendedRays.ts'
 import { createJointFrames, settleFrames, type JointFrames } from '../src/render/posedRays.ts'
-import { sceneToTexture, slab } from '../src/render/rays.ts'
+import { cameraRay, sceneToTexture, slab } from '../src/render/rays.ts'
 import { skinPoint, unskinPoint } from '../src/rig/inverse.ts'
 import { jointCellBoxes, jointSceneBoxes } from '../src/rig/owners.ts'
 import { bindSkeleton, scanPose, skinningMatrices, sourceOfScene, type Placement, type Pose } from '../src/rig/pose.ts'
@@ -337,6 +340,188 @@ void test('on a bent pose the read sends back every point to where it was posed,
   // the cells across it and for the nearest
   assert.equal(warmGathers, 1)
   assert.ok(warmMost <= 16, `a warm start made ${warmMost} fetches`)
+})
+
+// The library's arms out, which raises both arms from the chest and folds the flesh of each shoulder over itself
+function armsOut(): Pose {
+  const json: unknown = JSON.parse(readFileSync(new URL('../public/motion/arms-out.json', import.meta.url), 'utf8'))
+  return { rotations: rotationsOfAngles(readAnglePose(json, 'arms out')), root: bound.offsets.hips.clone() }
+}
+
+void test("flesh of another chain with no wall to a side is read as its own chain's, not as the side's", (t) => {
+  const pose = posingOf(armsOut())
+  const gathered = createGathered()
+  const answer = createAnswer()
+  const counts = { fetches: 0 }
+  let checked = 0
+  let apart = 0
+  let farthest = 0
+  // Points between the cells, each gathered for every chain: where the nearest cell is another chain's and records no
+  // wall to the chain asked for, the flesh is foreign to it
+  for (let n = 0; n < file.cells.chain.length; n += 61) {
+    if (file.cells.chain[n] === noChain || volume.coverage[n] < 128) continue
+    const point = cellCentre(n).add(new Vector3(0.37, -0.21, 0.44).multiply(new Vector3(...file.spacing)))
+    for (let side = 0; side < chainNames.length; side++) {
+      if (!gather(cells, pose.blend, point, side, gathered) || !gathered.foreign) continue
+      const own = gathered.nearChain
+      const asSide = gathered.posed.clone()
+      assert.ok(gather(cells, pose.blend, point, own, gathered) && !gathered.foreign)
+      const asOwn = gathered.posed.clone()
+      // Solved for from there as the side's, the point its own chain carries it to is found as that chain's, where it is
+      assert.ok(solve(cells, pose.blend, asOwn, point, side, 2, answer, counts), 'the point is not found')
+      assert.equal(answer.side, own)
+      assert.ok(answer.gathered.distanceTo(point) < 1e-9)
+      checked++
+      // Read as the side's it would lie elsewhere wherever a cell about it gives the side's joints across a wall
+      const off = asSide.distanceTo(asOwn)
+      farthest = Math.max(farthest, off)
+      if (off > 0.5) apart++
+    }
+  }
+  t.diagnostic(`${checked} foreign points; read as the side's, ${apart} would be carried over half a millimetre from where their own chain carries them, at most ${farthest.toFixed(0)} mm`)
+  assert.ok(checked > 20000, `only ${checked} foreign points`)
+  assert.ok(apart > 100, `only ${apart} carried elsewhere as the side's`)
+})
+
+// Whether a posed point lies in the body, by a search far wider than the read's: for each side a start's cell names, from
+// every joint's own inverse and from every seed of the 27 lattice cells about the point, Newton's steps with the
+// gather's slope, each halved until it brings the point nearer, and once more keeping straight on through any stretch
+// the blend has folded; flesh found where the point is the side's own, as the read owns it, and in the body
+function fleshBySearch(posing: Posing, q: Vector3): boolean {
+  const gathered: Gathered = createGathered()
+  const at = new Vector3()
+  const tried = new Vector3()
+  const residual = new Vector3()
+  const step = new Vector3()
+  const heading = new Vector3()
+  const [gx, gy, gz] = file.size
+  let side = 0
+  // A gather for the side the flesh is of
+  const gatherAt = (rest: Vector3) => {
+    for (let turn = 0; turn < 4; turn++) {
+      if (!gather(cells, posing.blend, rest, side, gathered)) return false
+      if (!gathered.foreign) return true
+      side = gathered.nearChain
+    }
+    return false
+  }
+  const search = (start: Vector3, startSide: number, through: boolean) => {
+    side = startSide
+    at.copy(start)
+    if (!gatherAt(at)) return false
+    let miss = residual.copy(q).sub(gathered.posed).length()
+    heading.set(0, 0, 0)
+    for (let n = 0; n < 24 && miss > 1e-3; n++) {
+      const inverse = gathered.inverse
+      step.set(
+        inverse[0] * residual.x + inverse[1] * residual.y + inverse[2] * residual.z,
+        inverse[3] * residual.x + inverse[4] * residual.y + inverse[5] * residual.z,
+        inverse[6] * residual.x + inverse[7] * residual.y + inverse[8] * residual.z,
+      )
+      if (step.length() > cells.cellStep) step.setLength(cells.cellStep)
+      if (through && gathered.det < 0) {
+        if (heading.lengthSq() > 0) step.copy(heading).multiplyScalar(cells.cellStep)
+        else step.negate()
+        at.add(step)
+        if (!gatherAt(at)) return false
+        miss = residual.copy(q).sub(gathered.posed).length()
+        continue
+      }
+      if (step.lengthSq() === 0) break
+      heading.copy(step).normalize()
+      let taken = false
+      for (let halving = 0; halving < 6 && !taken; halving++) {
+        tried.copy(at).addScaledVector(step, 0.5 ** halving)
+        if (!gatherAt(tried)) continue
+        const there = q.distanceTo(gathered.posed)
+        if (there < miss || (through && halving === 0 && gathered.det < 0)) {
+          at.copy(tried)
+          miss = there
+          residual.copy(q).sub(gathered.posed)
+          taken = true
+        }
+      }
+      if (!taken) break
+    }
+    if (miss > 0.5 || !gatherAt(at)) return false
+    return (!gathered.parted || gathered.measure >= 128) && coverageAt(at) >= 0.5
+  }
+  const cell = new Vector3()
+  const from = (start: Vector3) => {
+    cell.copy(start).applyMatrix4(cells.toCell)
+    const [i, j, k] = [Math.floor(cell.x), Math.floor(cell.y), Math.floor(cell.z)]
+    if (i < 0 || j < 0 || k < 0 || i >= gx || j >= gy || k >= gz) return false
+    const n = i + gx * (j + gy * k)
+    for (const chain of new Set([file.cells.chain[n], file.cells.otherChain[n]])) {
+      if (chain !== noChain && (search(start, chain, false) || search(start, chain, true))) return true
+    }
+    return false
+  }
+  const start = new Vector3()
+  const inverse = new Matrix4()
+  for (const matrix of posing.matrices) if (from(start.copy(q).applyMatrix4(inverse.copy(matrix).invert()))) return true
+  const [lx, ly, lz] = latticeSize
+  const [i, j, k] = [0, 1, 2].map((axis) => Math.floor((q.getComponent(axis) - posing.lattice.min[axis]) / posing.lattice.spacing[axis]))
+  for (let near = 0; near < 27; near++) {
+    const [a, b, c] = [i + (near % 3) - 1, j + (Math.floor(near / 3) % 3) - 1, k + Math.floor(near / 9) - 1]
+    if (a < 0 || b < 0 || c < 0 || a >= lx || b >= ly || c >= lz) continue
+    for (const seeds of [posing.lattice.first, posing.lattice.second]) {
+      const seed = seeds[a + lx * (b + ly * c)] - 1
+      if (seed >= 0 && from(start.set(seed % gx, Math.floor(seed / gx) % gy, Math.floor(seed / (gx * gy))).applyMatrix4(cells.fromCell))) return true
+    }
+  }
+  return false
+}
+
+void test('where a raised arm folds the shoulder over itself, few of the rays close by lose the flesh', (t) => {
+  const pose = posingOf(armsOut())
+  // The male's chest and shoulders seen close from the front and a little to his left: the harness's close view, from
+  // 900 mm, 20° round and 10° up, looking at a point 550 mm above the body's middle, 1280 by 713 pixels of which the 925
+  // left of the page's panel are drawn
+  const camera = new PerspectiveCamera(50, 1280 / 713, 1, 20000)
+  const [round, up] = [(20 * Math.PI) / 180, (10 * Math.PI) / 180]
+  camera.position.set(900 * Math.cos(up) * Math.sin(round), 550 + 900 * Math.sin(up), 900 * Math.cos(up) * Math.cos(round))
+  camera.lookAt(0, 550, 0)
+  camera.updateMatrixWorld()
+  const answer = createAnswer()
+  let meeting = 0
+  let losing = 0
+  let steps = 0
+  let fetches = 0
+  let warmMost = 0
+  // Every sixteenth pixel each way, each ray stepped through the stretch it may find flesh on
+  for (let py = 0; py < 713; py += 16) {
+    for (let px = 0; px < 925; px += 16) {
+      const ray = cameraRay([((px + 0.5) / 1280) * 2 - 1, 1 - ((py + 0.5) / 713) * 2], camera.projectionMatrixInverse, camera.matrixWorld)
+      const { tEnter, tExit } = slab(ray.origin, ray.direction, pose.frames.bounds.min, pose.frames.bounds.max)
+      if (tExit < tEnter) continue
+      const stretch = blendedStretch(pose.rigid, pose.frames, pose.blend, ray.origin, ray.direction, Math.max(tEnter, 0), tExit)
+      const blended = createBlendedRay()
+      let wasBody = false
+      let met = false
+      let lost = false
+      for (let distance = stretch.from; distance <= stretch.to; distance += stepMm) {
+        steps++
+        const q = ray.origin.clone().addScaledVector(ray.direction, distance)
+        const body = readStep(cells, pose.blend, pose.lattice, blended, q, coverageAt, answer) && coverageAt(answer.read) >= 0.5
+        // A step read as none after one read as the body, where the wider search still finds flesh
+        if (!body && wasBody && !lost && fleshBySearch(pose, q)) lost = true
+        if (body) met = true
+        wasBody = body
+      }
+      fetches += blended.fetches
+      warmMost = Math.max(warmMost, blended.warmMost)
+      if (met) meeting++
+      if (lost) losing++
+    }
+  }
+  const share = losing / meeting
+  t.diagnostic(`${meeting} rays meet the body; ${losing} lose flesh for a step or more (${(100 * share).toFixed(2)} %); ${(fetches / steps).toFixed(2)} fetches a step, a warm start at most ${warmMost}`)
+  assert.ok(meeting > 800, `only ${meeting} rays meet the body`)
+  // Before a start carried on went through a fold, and with fewer gathers on from it and from the lattice, 5 % did
+  assert.ok(share <= 0.025, `${(100 * share).toFixed(2)} % of the rays lose the flesh`)
+  assert.ok(warmMost <= 16, `a warm start made ${warmMost} fetches`)
+  assert.ok(fetches / steps < 14, `${(fetches / steps).toFixed(2)} fetches a step`)
 })
 
 void test("the lattice's texels name each seed's cell, and nothing where it has none", () => {
