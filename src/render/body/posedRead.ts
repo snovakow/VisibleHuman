@@ -6,7 +6,7 @@ import { jointNames } from '../../rig/rig.ts'
 import type { RigFile } from '../../rig/rigFile.ts'
 import type { CutBox } from '../cuts.ts'
 import type { Posed } from '../posed.ts'
-import { createJointFrames, jointCount, settleFrames, type Box } from '../posedRays.ts'
+import { createJointFrames, jointCount, settleFrames, type Box, type JointFrames } from '../posedRays.ts'
 import { leastDirection, sceneToCell } from '../rays.ts'
 import type { Body } from './body.ts'
 import { emptyTexture } from './textures.ts'
@@ -46,9 +46,10 @@ export interface PosedRead {
   boundsMax: UniformNode<'vec3'>
   center: Node<'vec3'>
   half: Node<'vec3'>
-  // The mask of a ray from an origin along a direction, between two distances along it, its boxes cut or whole.
-  // Called inside the shader function that marches, since it declares the ray's variables there
-  ray(origin: Node<'vec3'>, direction: Node<'vec3'>, tEnter: Node<'float'>, tExit: Node<'float'>, cut: boolean): PosedRay
+  // The mask of a ray from an origin along a direction, between two distances along it, its boxes cut or whole, or the
+  // blended read's boxes where asked, which the cuts take no part in. Called inside the shader function that marches,
+  // since it declares the ray's variables there
+  ray(origin: Node<'vec3'>, direction: Node<'vec3'>, tEnter: Node<'float'>, tExit: Node<'float'>, cut: boolean, grown?: boolean): PosedRay
   // What a read finds at a point a distance along the ray, within the cuts or not as its mask was found, where two
   // joints' candidates passing are told apart by the body's coverage at each, the greater winning and the lower joint
   // on a tie
@@ -68,8 +69,14 @@ export interface PosedRead {
   // it, in the scan: up through Axial's, forward through Coronal's and to the right through Sagittal's. A very great
   // distance while no cut is open
   nearestCut(rest: Node<'vec3'>): { distance: Node<'float'>; outward: Node<'vec3'> }
-  // The posed bounds as last set, for the steps a ray through them can take
+  // The posed bounds as last set, for the steps a ray through them can take; the joints' frames they come from, and each
+  // joint's skinning matrix, from the scan to the pose, as last set
   readonly bounds: Box
+  readonly frames: JointFrames
+  readonly skinning: readonly Matrix4[]
+  // The boxes a ray that asks for the blended read's is tested against, each joint's in its own frame, until the next
+  // pose
+  setBlendedBoxes(boxes: readonly Box[]): void
   // Reads a body's rig, posed, or nothing while there's no posed body. The rig's texture stays the binding's; the read
   // holds it only while it's bound to it
   bind(body: Body | null): void
@@ -111,6 +118,10 @@ export function createPosedRead(): PosedRead {
   const highs = jointNames.map(() => new Vector4())
   const boxMin = uniformArray<'vec4'>(lows, 'vec4')
   const boxMax = uniformArray<'vec4'>(highs, 'vec4')
+  const blendedLows = jointNames.map(() => new Vector4())
+  const blendedHighs = jointNames.map(() => new Vector4())
+  const blendedMin = uniformArray<'vec4'>(blendedLows, 'vec4')
+  const blendedMax = uniformArray<'vec4'>(blendedHighs, 'vec4')
   const present = uniform(0, 'int')
   // From the scene to the rig's cells, and the last cell along each axis, which a fetch is held within
   const toCell = uniform(new Matrix4())
@@ -149,15 +160,15 @@ export function createPosedRead(): PosedRead {
     boundsMax,
     center: boundsMin.add(boundsMax).mul(0.5),
     half: boundsMax.sub(boundsMin).mul(0.5),
-    ray(origin, direction, tEnter, tExit, cut) {
+    ray(origin, direction, tEnter, tExit, cut, grown = false) {
       const mask = int(0).toVar()
       const lowest = int(jointCount).toVar()
       const highest = int(-1).toVar()
       const from = tExit.toVar()
       const to = tEnter.toVar()
       Loop(jointCount, ({ i }) => {
-        const low = lowOf(i, cut).toVar()
-        const high = highOf(i, cut).toVar()
+        const low = (grown ? blendedMin.element(i).xyz : lowOf(i, cut)).toVar()
+        const high = (grown ? blendedMax.element(i).xyz : highOf(i, cut)).toVar()
         // A box the cuts leave nothing of is met by no ray
         If(present.shiftRight(i).bitAnd(1).equal(1).and(all(low.lessThanEqual(high))), () => {
           // The ray in the joint's frame, by the slab test of rays.ts, its directions kept away from zero
@@ -248,6 +259,15 @@ export function createPosedRead(): PosedRead {
       return { distance, outward }
     },
     bounds: frames.bounds,
+    frames,
+    skinning,
+    setBlendedBoxes(boxes) {
+      for (let joint = 0; joint < jointCount; joint++) {
+        const { min: low, max: high } = boxes[joint]
+        blendedLows[joint].set(low[0], low[1], low[2], 0)
+        blendedHighs[joint].set(high[0], high[1], high[2], 0)
+      }
+    },
     bind(body) {
       const posed = body?.posed ?? null
       if (posed === (bound?.posed ?? null) && body?.bounds === bound?.body.bounds) return

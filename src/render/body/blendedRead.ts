@@ -1,0 +1,811 @@
+import { Data3DTexture, Matrix4, NearestFilter, NoColorSpace, RGBAFormat, UnsignedByteType, Vector3 } from 'three'
+import { abs, all, bool, Break, clamp, cross, dot, float, floor, If, int, ivec3, ivec4, length, Loop, max, min, mix, select, step, texture3D, uniform, uniformArray, vec2, vec3, vec4 } from 'three/tsl'
+import type { Node, UniformNode } from 'three/webgpu'
+import { noOwnerChain } from '../../rig/owners.ts'
+import { jointNames } from '../../rig/rig.ts'
+import type { RigFile } from '../../rig/rigFile.ts'
+import { mostJoints } from '../../rig/sampling.ts'
+import type { Triple } from '../../volume/format.ts'
+import {
+  bakeLattice,
+  blendPose,
+  blendTolerance,
+  cellMappings,
+  coldGathers,
+  createBlendFrames,
+  resumedGathers,
+  createLattice,
+  latticeHolds,
+  latticeSize,
+  latticeSources,
+  latticeTexels,
+  packLattice,
+  partedBy,
+  refineTolerance,
+  warmGathers,
+  type LatticeSources,
+} from '../blendedRays.ts'
+import type { CutBox } from '../cuts.ts'
+import type { Box } from '../posedRays.ts'
+import type { Body } from './body.ts'
+import { sceneToTexture } from '../rays.ts'
+import { createPosedRead, type PosedRead } from './posedRead.ts'
+import { emptyTexture } from './textures.ts'
+
+// The blended read: how the per-pixel styles read a posed body whose flesh bends with the bones about it, behind the
+// sampler. A point of the posed scene came from where the blend of the eight rig cells about a point of the scan, by
+// the shares they give, carries that point onto it; along each pixel's ray the read finds that point by Newton's
+// method with the slope the same eight cells give, starting each step from the last step's answer, or, where the ray
+// meets a part of the body afresh, from the lattice of the inverse baked for the pose. src/render/blendedRays.ts is its
+// twin on the CPU, where the tests prove it and which says why each piece is as it is; this holds the same in TSL.
+// The rigid read beside it, src/render/body/posedRead.ts, still reads every shadow, and its joints' boxes, grown by how
+// far the blend carries each joint's flesh, bound the stretch of a ray the blended read looks along
+
+// What a step of a ray finds: whether any side's flesh is there, the point of the scan read, the inverse of the
+// blend's slope there, row by row, which carries a direction or the ray between the scan and the posed scene; the
+// posed point; its side, whether the wall the side is party to there has parted, and the side's measure of the wall and
+// its slope, from 0 to 255 and per millimetre; and the fields the reader's function read at the point
+export interface BlendClaim {
+  found: Node<'bool'>
+  read: Node<'vec3'>
+  rows: readonly [Node<'vec3'>, Node<'vec3'>, Node<'vec3'>]
+  posed: Node<'vec3'>
+  side: Node<'int'>
+  parted: Node<'bool'>
+  measure: Node<'float'>
+  slope: Node<'vec3'>
+  fields: Node<'vec2'>
+  // Whether every joint the point follows is still, so that the blend moves nothing there and the point read is the
+  // posed point itself, its slope none
+  still: Node<'bool'>
+}
+
+export interface BlendedRay {
+  // The stretch of the ray the read may find flesh on
+  from: Node<'float'>
+  to: Node<'float'>
+  // Reads the posed point a step of the ray reaches; called once in the shader, in the loop that steps, since it
+  // carries the last step's answer on to the next
+  step(point: Node<'vec3'>): BlendClaim
+}
+
+export interface BlendedRead {
+  // The rigid read the shadows go through, bound and posed with this one
+  rigid: PosedRead
+  // The posed bounds, which no point of the posed body lies outside, as their corners, centre and half extents
+  boundsMin: UniformNode<'vec3'>
+  boundsMax: UniformNode<'vec3'>
+  center: Node<'vec3'>
+  half: Node<'vec3'>
+  readonly bounds: Box
+  // A ray's reads, its fields read at each answer by the function given. Called inside the shader function that
+  // marches, since it declares the ray's variables there
+  ray(origin: Node<'vec3'>, direction: Node<'vec3'>, tEnter: Node<'float'>, tExit: Node<'float'>, fieldsAt: (rest: Node<'vec3'>) => Node<'vec2'>): BlendedRay
+  // A point of the posed scene near a claim taken into the scan by the claim's slope, and a way out of a surface in the
+  // scan carried out to the posed scene, as a surface's normal is, by the slope's inverse transposed
+  restNear(claim: Pick<BlendClaim, 'read' | 'rows' | 'posed'>, point: Node<'vec3'>): Node<'vec3'>
+  posedNormal(rows: BlendClaim['rows'], normal: Node<'vec3'>): Node<'vec3'>
+  // A direction of the posed scene taken into the scan, as the rows carry the ray
+  restDirection(rows: BlendClaim['rows'], direction: Node<'vec3'>): Node<'vec3'>
+  // How far a point of the scan lies inside the cuts that are open, in millimetres, a very great distance while none
+  // is, and the way out of the body through the nearest one's plane, in the scan
+  cutField(rest: Node<'vec3'>): { distance: Node<'float'>; outward: Node<'vec3'> }
+  // The side's measure of the wall at a point of the scan near a claim, from the claim's measure and slope
+  measureNear(claim: Pick<BlendClaim, 'read' | 'measure' | 'slope'>, rest: Node<'vec3'>): Node<'float'>
+  // The way out of a side's flesh through its parted wall at a point of the scan: against the slope of the wall's
+  // measure, smoothed over a rig cell's cube, as a skin's normal is over a voxel's
+  wallOutward(rest: Node<'vec3'>, side: Node<'int'>): Node<'vec3'>
+  bind(body: Body | null): void
+  setCuts(box: CutBox): void
+  // Brings the joints' frames, the lattice and the bounds up to date with the bones, where they have turned since;
+  // true where they changed
+  pose(): boolean
+  dispose(): void
+}
+
+// No chain in the packed texels, the owner byte's code
+const noCode = noOwnerChain
+// The wall field at a wall, and how much coverage makes the body, as the skin's isolevel
+const wallMiddle = 128
+const bodyShare = 128 / 255
+// A distance, in millimetres, farther than any point of a body lies from anything, for a cut that isn't open
+const farFromCuts = 1e6
+
+// Each rig file's lattice sources, found once for the file and the level they're placed in, whose coverage tells the
+// body from the air
+const sourcesOf = new WeakMap<RigFile, { volume: Body['volume']; half: Triple; center: Triple; sources: LatticeSources }>()
+// How much coverage makes the body, as a byte, as the skin's isolevel
+const bodyByte = 128
+// How much nearer than it has come a step must bring the point, from a start in the lattice, for the solve to go on after
+// three that don't
+const stalled = 0.9
+
+export function createBlendedRead(): BlendedRead {
+  const rigid = createPosedRead()
+  const emptyOwn = emptyTexture(RGBAFormat)
+  const emptyAcross = emptyTexture(RGBAFormat)
+  const own = texture3D(emptyOwn)
+  const across = texture3D(emptyAcross)
+  const latticeData = new Uint8Array(latticeTexels)
+  const latticeTexture = new Data3DTexture(latticeData, latticeSize[0], latticeSize[1], latticeSize[2] * 2)
+  latticeTexture.format = RGBAFormat
+  latticeTexture.type = UnsignedByteType
+  latticeTexture.minFilter = NearestFilter
+  latticeTexture.magFilter = NearestFilter
+  latticeTexture.generateMipmaps = false
+  latticeTexture.colorSpace = NoColorSpace
+  latticeTexture.needsUpdate = true
+  const lattice = texture3D(latticeTexture)
+  // Each joint's skinning matrix, the rigid read's own, from the scan to the pose
+  const matrices = uniformArray<'mat4'>([...rigid.skinning], 'mat4')
+  const still = uniform(0, 'int')
+  // Whether every joint is still, so that the pose moves nothing at all
+  const everyStill = uniform(false)
+  const toCell = uniform(new Matrix4())
+  const fromCell = uniform(new Matrix4())
+  const lastCell = uniform(new Vector3())
+  // A rig cell's length along the scene's x, y and z, and the longest a step may be, the least of them
+  const cellSize = uniform(new Vector3(1, 1, 1))
+  const cellStep = uniform(1)
+  const latticeMin = uniform(new Vector3())
+  const latticeSpacing = uniform(new Vector3(1, 1, 1))
+  const boundsMin = uniform(new Vector3())
+  const boundsMax = uniform(new Vector3())
+  const cutMin = uniform(new Vector3())
+  const cutMax = uniform(new Vector3())
+  const openCuts = uniform(new Vector3())
+
+  const lastLattice = new Vector3(latticeSize[0] - 1, latticeSize[1] - 1, latticeSize[2] - 1)
+  const lattice2 = createLattice()
+  const frames = createBlendFrames()
+  let blendPoseNow = blendPose(rigid.skinning)
+
+  let bound: { body: Body; file: RigFile; sources: LatticeSources; cellStep: number } | null = null
+  let settledTurns = -1
+
+  const unbind = () => {
+    if (!bound) return
+    bound.body.posed?.textures.release('own')
+    bound.body.posed?.textures.release('across')
+    bound = null
+  }
+
+  // A texel's four bytes
+  const bytesOf = (texel: Node<'vec4'>) => ivec4(texel.mul(255).add(0.5))
+  const inGrid = (cell: Node<'ivec3'>) => {
+    const at = vec3(cell)
+    return all(at.greaterThanEqual(vec3(0))).and(all(at.lessThanEqual(lastCell)))
+  }
+  const pairOf = (chain: Node<'int'>, other: Node<'int'>) => select(chain.lessThan(other), chain.mul(8).add(other), other.mul(8).add(chain))
+  // A vector held to a length
+  const held = (v: Node<'vec3'>, longest: Node<'float'>) => v.mul(min(float(1), longest.div(max(length(v), 1e-9))))
+  const carriedBy = (rows: BlendClaim['rows'], v: Node<'vec3'>) => vec3(dot(rows[0], v), dot(rows[1], v), dot(rows[2], v))
+
+  return {
+    rigid,
+    boundsMin,
+    boundsMax,
+    center: boundsMin.add(boundsMax).mul(0.5),
+    half: boundsMax.sub(boundsMin).mul(0.5),
+    bounds: frames.bounds,
+    ray(origin, direction, tEnter, tExit, fieldsAt) {
+      const mask = rigid.ray(origin, direction, tEnter, tExit, true, true)
+
+      // The answer the last step kept, which the next starts from, is the claim's: the step's read where it found its
+      // side's flesh, and otherwise the answer it carried on, as where its side's flesh ended at a parted wall or in the
+      // air beside the skin; whether there is one; and the last step's point, which with the claim's slope says where
+      // the next start lies. Each value the read holds at once is one fewer for the GPU to keep about the ray
+      const trackValid = bool(false).toVar()
+      const lastPoint = vec3(0).toVar()
+      // What the step reads
+      const claimFound = bool(false).toVar()
+      const claimRead = vec3(0).toVar()
+      const claimRow0 = vec3(0).toVar()
+      const claimRow1 = vec3(0).toVar()
+      const claimRow2 = vec3(0).toVar()
+      const claimSide = int(0).toVar()
+      const claimParted = bool(false).toVar()
+      const claimMeasure = float(0).toVar()
+      const claimSlope = vec3(0).toVar()
+      const claimFields = vec2(0).toVar()
+      const claimStill = bool(false).toVar()
+      // Whether a solve came within the tolerance, its answer then being its last gather's findings, read at the point
+      // it gathered, which it leaves where it was
+      const solved = bool(false).toVar()
+      // A gather's findings
+      const gFound = bool(false).toVar()
+      const gPosed = vec3(0).toVar()
+      const gRow0 = vec3(0).toVar()
+      const gRow1 = vec3(0).toVar()
+      const gRow2 = vec3(0).toVar()
+      const gStill = bool(false).toVar()
+      const gParted = bool(false).toVar()
+      const gMeasure = float(0).toVar()
+      const gSlope = vec3(0).toVar()
+      // The count of the bits set in a mask of joints, which GLSL ES 3.0 has no function for
+      const bitsIn = (joints: Node<'int'>) => {
+        const a = joints.sub(joints.shiftRight(1).bitAnd(0x55555555)).toVar()
+        const b = a.bitAnd(0x33333333).add(a.shiftRight(2).bitAnd(0x33333333)).toVar()
+        return b.add(b.shiftRight(4)).bitAnd(0x0f0f0f0f).mul(0x01010101).shiftRight(24).bitAnd(63)
+      }
+
+      // The gather at a point of the scan for a side's flesh, as gather in blendedRays.ts makes it. The nearest cell's
+      // texel is fetched first, since the wall is filtered among the cells that record its pair, and serves its turn
+      // among the eight; each value the gather holds at once is one fewer for the GPU to keep about the ray. Each
+      // cell's two joints are summed into two joints held in hand, by their shares and their shares' slopes along the
+      // cells' axes, and a joint held is carried into the blend's sums when a third turns up and at the end: its matrix
+      // by its share, and its image of the point by its share's slope. The sums are each joint's share's, so a joint
+      // carried in twice counts as it would once. Where the eight cells name more than the four joints a place keeps,
+      // which about one cube in two thousand does, each joint's share is summed afresh and the cells are gathered again
+      // for the four greatest alone, the lower joint first among equals
+      const packed = (texel: Node<'vec4'>) => {
+        const b = bytesOf(texel)
+        return b.x.bitOr(b.y.shiftLeft(8)).bitOr(b.z.shiftLeft(16)).bitOr(b.w.shiftLeft(24))
+      }
+      const byteOf = (word: Node<'int'>, n: number) => word.shiftRight(8 * n).bitAnd(255)
+      // A cell beyond the grid reads as one beyond the body's reach
+      const noCell = 0xffff
+      const gatherAt = (rest: Node<'vec3'>, side: Node<'int'>) => {
+        const g = toCell.mul(vec4(rest, 1)).xyz.sub(0.5).toVar()
+        const base = floor(g).toVar()
+        const f = g.sub(base).toVar()
+        const baseCell = ivec3(base).toVar()
+        // A cell's texel as one word, or one beyond the body's reach for a cell beyond the grid
+        const wordAt = (cell: Node<'ivec3'>) => select(inGrid(cell), packed(own.load(ivec3(clamp(vec3(cell), vec3(0), lastCell)))), int(noCell))
+        const nearestOffset = ivec3(step(vec3(0.5), f)).toVar()
+        const nearest = nearestOffset.x.add(nearestOffset.y.mul(2)).add(nearestOffset.z.mul(4)).toVar()
+        const nearestCell = baseCell.add(nearestOffset).toVar()
+        const nearWord = wordAt(nearestCell).toVar()
+        // A corner's word: the nearest's, fetched already, or the cell's own
+        const wordOf = (corner: Node<'int'>) => {
+          const word = int(0).toVar()
+          If(corner.equal(nearest), () => {
+            word.assign(nearWord)
+          }).Else(() => {
+            word.assign(wordAt(baseCell.add(ivec3(corner.bitAnd(1), corner.shiftRight(1).bitAnd(1), corner.shiftRight(2).bitAnd(1)))))
+          })
+          return word
+        }
+        const nearChain = byteOf(nearWord, 0).shiftRight(5).toVar()
+        const nearOther = byteOf(nearWord, 1).shiftRight(5).toVar()
+        const walled = nearChain.notEqual(noCode).and(nearOther.notEqual(noCode)).and(nearChain.equal(side).or(nearOther.equal(side))).toVar()
+        const pair = select(walled, pairOf(nearChain, nearOther), int(-1)).toVar()
+        const wallSum = float(0).toVar()
+        const wallWeights = float(0).toVar()
+        const wallSlope = vec3(0).toVar()
+        const nearSlope = vec3(0).toVar()
+        const at = vec4(rest, 1)
+        // The blend's sums: the shares; each joint's image of the point and its turn, column by column, by its share;
+        // each joint's image of the point by its share's slope along the cells' i, j and k; and the shares' slopes
+        const total = float(0).toVar()
+        const image = vec3(0).toVar()
+        const turn0 = vec3(0).toVar()
+        const turn1 = vec3(0).toVar()
+        const turn2 = vec3(0).toVar()
+        const lean0 = vec3(0).toVar()
+        const lean1 = vec3(0).toVar()
+        const lean2 = vec3(0).toVar()
+        const shareSlope = vec3(0).toVar()
+        // The joints met, and those kept: all of them, unless more than the most a place keeps were met
+        const seen = int(0).toVar()
+        const keep = int(-1).toVar()
+        // The two joints held in hand, the more recently met first
+        const heldJoint = int(-1).toVar()
+        const heldShare = float(0).toVar()
+        const heldSlope = vec3(0).toVar()
+        const olderJoint = int(-1).toVar()
+        const olderShare = float(0).toVar()
+        const olderSlope = vec3(0).toVar()
+        const carryIn = (joint: Node<'int'>, share: Node<'float'>, slope: Node<'vec3'>) => {
+          If(joint.greaterThanEqual(0), () => {
+            const matrix = matrices.element(joint).toVar()
+            const its = matrix.mul(at).xyz.toVar()
+            total.addAssign(share)
+            image.addAssign(its.mul(share))
+            turn0.addAssign(matrix.mul(vec4(1, 0, 0, 0)).xyz.mul(share))
+            turn1.addAssign(matrix.mul(vec4(0, 1, 0, 0)).xyz.mul(share))
+            turn2.addAssign(matrix.mul(vec4(0, 0, 1, 0)).xyz.mul(share))
+            lean0.addAssign(its.mul(slope.x))
+            lean1.addAssign(its.mul(slope.y))
+            lean2.addAssign(its.mul(slope.z))
+            shareSlope.addAssign(slope)
+          })
+        }
+        // A cell's skinning, the side's: its own, or across a wall from the side, the side's flesh beside the wall
+        const skinOf = (cell: Node<'ivec3'>, word: Node<'int'>, chain: Node<'int'>, other: Node<'int'>) => {
+          const skin = ivec3(byteOf(word, 0).bitAnd(31), byteOf(word, 1).bitAnd(31), byteOf(word, 2)).toVar()
+          If(chain.notEqual(side).and(other.equal(side)), () => {
+            skin.assign(bytesOf(across.load(cell)).xyz)
+          })
+          return skin
+        }
+        Loop(2, ({ i: pass }) => {
+          If(pass.equal(1).and(bitsIn(seen).lessThanEqual(mostJoints)), () => {
+            Break()
+          })
+          If(pass.equal(1), () => {
+            // Each joint met's share summed afresh, the four greatest kept
+            const best0 = float(-1).toVar()
+            const best1 = float(-1).toVar()
+            const best2 = float(-1).toVar()
+            const best3 = float(-1).toVar()
+            const joint0 = int(0).toVar()
+            const joint1 = int(0).toVar()
+            const joint2 = int(0).toVar()
+            const joint3 = int(0).toVar()
+            Loop(jointNames.length, ({ i: joint }) => {
+              If(seen.shiftRight(joint).bitAnd(1).equal(1), () => {
+                const share = float(0).toVar()
+                Loop(8, ({ i: corner }) => {
+                  const offset = ivec3(corner.bitAnd(1), corner.shiftRight(1).bitAnd(1), corner.shiftRight(2).bitAnd(1)).toVar()
+                  const word = wordOf(corner).toVar()
+                  const chain = byteOf(word, 0).shiftRight(5).toVar()
+                  If(chain.notEqual(noCode), () => {
+                    const w = mix(vec3(1).sub(f), f, vec3(offset)).toVar()
+                    const near = w.x.mul(w.y).mul(w.z).toVar()
+                    const skin = skinOf(baseCell.add(offset), word, chain, byteOf(word, 1).shiftRight(5))
+                    const part = float(skin.z).div(255).toVar()
+                    share.addAssign(select(skin.x.equal(joint), near.mul(part), float(0)).add(select(skin.y.equal(joint), near.mul(part.oneMinus()), float(0))))
+                  })
+                })
+                // Into its place among the four greatest
+                If(share.greaterThan(best0), () => {
+                  best3.assign(best2)
+                  joint3.assign(joint2)
+                  best2.assign(best1)
+                  joint2.assign(joint1)
+                  best1.assign(best0)
+                  joint1.assign(joint0)
+                  best0.assign(share)
+                  joint0.assign(joint)
+                })
+                  .ElseIf(share.greaterThan(best1), () => {
+                    best3.assign(best2)
+                    joint3.assign(joint2)
+                    best2.assign(best1)
+                    joint2.assign(joint1)
+                    best1.assign(share)
+                    joint1.assign(joint)
+                  })
+                  .ElseIf(share.greaterThan(best2), () => {
+                    best3.assign(best2)
+                    joint3.assign(joint2)
+                    best2.assign(share)
+                    joint2.assign(joint)
+                  })
+                  .ElseIf(share.greaterThan(best3), () => {
+                    best3.assign(share)
+                    joint3.assign(joint)
+                  })
+              })
+            })
+            keep.assign(int(1).shiftLeft(joint0).bitOr(int(1).shiftLeft(joint1)).bitOr(int(1).shiftLeft(joint2)).bitOr(int(1).shiftLeft(joint3)))
+            total.assign(0)
+            image.assign(vec3(0))
+            turn0.assign(vec3(0))
+            turn1.assign(vec3(0))
+            turn2.assign(vec3(0))
+            lean0.assign(vec3(0))
+            lean1.assign(vec3(0))
+            lean2.assign(vec3(0))
+            shareSlope.assign(vec3(0))
+          })
+          Loop(8, ({ i: corner }) => {
+            const offset = ivec3(corner.bitAnd(1), corner.shiftRight(1).bitAnd(1), corner.shiftRight(2).bitAnd(1)).toVar()
+            const word = wordOf(corner).toVar()
+            const chain = byteOf(word, 0).shiftRight(5).toVar()
+            const other = byteOf(word, 1).shiftRight(5).toVar()
+            If(chain.notEqual(noCode), () => {
+              const o = vec3(offset).toVar()
+              const w = mix(vec3(1).sub(f), f, o).toVar()
+              const near = w.x.mul(w.y).mul(w.z).toVar()
+              const sign = o.mul(2).sub(1)
+              const nearness = vec3(sign.x.mul(w.y).mul(w.z), sign.y.mul(w.x).mul(w.z), sign.z.mul(w.x).mul(w.y)).toVar()
+              If(pass.equal(0).and(other.notEqual(noCode)).and(pairOf(chain, other).equal(pair)), () => {
+                const wall = float(byteOf(word, 3))
+                wallSum.addAssign(near.mul(wall))
+                wallWeights.addAssign(near)
+                wallSlope.addAssign(nearness.mul(wall))
+                nearSlope.addAssign(nearness)
+              })
+              If(near.greaterThan(0), () => {
+                const skin = skinOf(baseCell.add(offset), word, chain, other)
+                const part = float(skin.z).div(255).toVar()
+                Loop(2, ({ i: entry }) => {
+                  const joint = select(entry.equal(0), skin.x, skin.y).toVar()
+                  const portion = select(entry.equal(0), part, part.oneMinus()).toVar()
+                  If(near.mul(portion).greaterThan(0).and(keep.shiftRight(joint).bitAnd(1).equal(1)), () => {
+                    seen.assign(seen.bitOr(int(1).shiftLeft(joint)))
+                    If(joint.equal(heldJoint), () => {
+                      heldShare.addAssign(near.mul(portion))
+                      heldSlope.addAssign(nearness.mul(portion))
+                    })
+                      .ElseIf(joint.equal(olderJoint), () => {
+                        olderShare.addAssign(near.mul(portion))
+                        olderSlope.addAssign(nearness.mul(portion))
+                      })
+                      .Else(() => {
+                        carryIn(olderJoint, olderShare, olderSlope)
+                        olderJoint.assign(heldJoint)
+                        olderShare.assign(heldShare)
+                        olderSlope.assign(heldSlope)
+                        heldJoint.assign(joint)
+                        heldShare.assign(near.mul(portion))
+                        heldSlope.assign(nearness.mul(portion))
+                      })
+                  })
+                })
+              })
+            })
+          })
+          // The two still held carried in
+          Loop(2, ({ i: last }) => {
+            carryIn(select(last.equal(0), heldJoint, olderJoint), select(last.equal(0), heldShare, olderShare), select(last.equal(0), heldSlope, olderSlope))
+          })
+          heldJoint.assign(-1)
+          olderJoint.assign(-1)
+        })
+        gFound.assign(total.greaterThan(0))
+        If(gFound, () => {
+          const blended = image.div(total).toVar()
+          gPosed.assign(blended)
+          gStill.assign(seen.bitAnd(keep).bitAnd(still.bitNot()).equal(0))
+          // The slope's columns: each joint's turn by its share, and each joint's image of the point less the blend's,
+          // times the slope of its share, the slopes turned from the cells' axes into the scene's
+          const across0 = toCell.mul(vec4(1, 0, 0, 0)).xyz
+          const across1 = toCell.mul(vec4(0, 1, 0, 0)).xyz
+          const across2 = toCell.mul(vec4(0, 0, 1, 0)).xyz
+          const sceneShareSlope = vec4(shareSlope, 0).mul(toCell).xyz.toVar()
+          const leanAlong = (column: Node<'vec3'>) => lean0.mul(column.x).add(lean1.mul(column.y)).add(lean2.mul(column.z))
+          const c0 = turn0.add(leanAlong(across0)).sub(blended.mul(sceneShareSlope.x)).div(total).toVar()
+          const c1 = turn1.add(leanAlong(across1)).sub(blended.mul(sceneShareSlope.y)).div(total).toVar()
+          const c2 = turn2.add(leanAlong(across2)).sub(blended.mul(sceneShareSlope.z)).div(total).toVar()
+          // Its inverse, row by row, by its cofactors; nothing where it has none
+          const r0 = cross(c1, c2).toVar()
+          const det = dot(c0, r0).toVar()
+          const inverse = select(abs(det).lessThan(1e-12), float(0), float(1).div(det)).toVar()
+          gRow0.assign(r0.mul(inverse))
+          gRow1.assign(cross(c2, c0).mul(inverse))
+          gRow2.assign(cross(c0, c1).mul(inverse))
+
+          // The side's measure of the wall, and whether its two sides have parted
+          gParted.assign(false)
+          gSlope.assign(vec3(0))
+          If(nearChain.equal(noCode), () => {
+            gMeasure.assign(0)
+          })
+            .ElseIf(nearOther.equal(noCode), () => {
+              gMeasure.assign(select(nearChain.equal(side), float(255), float(0)))
+            })
+            .ElseIf(walled.not(), () => {
+              gMeasure.assign(0)
+            })
+            .Else(() => {
+              const filtered = wallWeights.greaterThan(0).toVar()
+              const wall = select(filtered, wallSum.div(max(wallWeights, 1e-9)), float(byteOf(nearWord, 3))).toVar()
+              const slope = select(filtered, wallSlope.sub(nearSlope.mul(wall)).div(max(wallWeights, 1e-9)), vec3(0))
+              // The field rises into the side of the pair whose chain comes first
+              const rising = select(nearChain.equal(side), side.lessThan(nearOther), side.lessThan(nearChain)).toVar()
+              const sign = select(rising, float(1), float(-1))
+              gMeasure.assign(select(rising, wall, float(255).sub(wall)))
+              gSlope.assign(vec4(slope, 0).mul(toCell).xyz.mul(sign))
+              const skin = ivec3(byteOf(nearWord, 0).bitAnd(31), byteOf(nearWord, 1).bitAnd(31), byteOf(nearWord, 2)).toVar()
+              If(nearChain.equal(side), () => {
+                skin.assign(bytesOf(across.load(nearestCell)).xyz)
+              })
+              const share = float(skin.z).div(255)
+              const beside = matrices.element(skin.x).mul(at).xyz.mul(share).add(matrices.element(skin.y).mul(at).xyz.mul(share.oneMinus()))
+              gParted.assign(length(beside.sub(blended)).greaterThan(partedBy))
+            })
+        })
+      }
+
+      // Newton's steps toward the point of the scan a side's blend carries onto a posed point
+      const at = vec3(0).toVar()
+      // Where a start stopped short, with its last gather in the flesh, the point it would go on from
+      const resumable = bool(false).toVar()
+      const solve = (point: Node<'vec3'>, start: Node<'vec3'>, side: Node<'int'>, gathers: Node<'int'>, stall: Node<'bool'>, resumes: Node<'bool'>) => {
+        solved.assign(false)
+        resumable.assign(false)
+        at.assign(start)
+        const nearestMiss = float(1e9).toVar()
+        const failing = int(0).toVar()
+        Loop({ start: int(0), end: gathers, type: 'int', condition: '<' }, ({ i: n }) => {
+          gatherAt(at, side)
+          If(gFound.not(), () => {
+            Break()
+          })
+          const residual = point.sub(gPosed).toVar()
+          const miss = length(residual).toVar()
+          // Within the finer tolerance, or within the coarser where the budget is spent and no start follows
+          If(miss.lessThan(refineTolerance).or(miss.lessThan(blendTolerance).and(n.equal(gathers.sub(1))).and(resumes.not())), () => {
+            solved.assign(true)
+            Break()
+          })
+          failing.assign(select(miss.greaterThan(nearestMiss.mul(stalled)), failing.add(1), int(0)))
+          If(stall.and(failing.equal(3)), () => {
+            Break()
+          })
+          nearestMiss.assign(min(nearestMiss, miss))
+          at.addAssign(held(vec3(dot(gRow0, residual), dot(gRow1, residual), dot(gRow2, residual)), cellStep))
+          If(n.equal(gathers.sub(1)), () => {
+            resumable.assign(true)
+          })
+        })
+      }
+
+      // The solve's answer, read at a point, kept as the claim, for the next step to start from and, where found, to read
+      const keepTrack = (side: Node<'int'>, read: Node<'vec3'>) => {
+        trackValid.assign(true)
+        claimRead.assign(read)
+        claimRow0.assign(gRow0)
+        claimRow1.assign(gRow1)
+        claimRow2.assign(gRow2)
+        claimSide.assign(side)
+        claimParted.assign(gParted)
+        claimMeasure.assign(gMeasure)
+        claimSlope.assign(gSlope)
+        claimStill.assign(gStill)
+      }
+
+      return {
+        // Where no joint has moved, the whole ray, since every point is read where it lies, as Motion none reads it,
+        // and some of the body's coverage lies beyond every joint's box, where the rig's reach ends
+        from: select(everyStill, tEnter, mask.from),
+        to: select(everyStill, tExit, mask.to),
+        step(point) {
+          // Where no joint has moved, as at the scan's pose, every point is where the scan holds it, and is read there,
+          // as Motion none reads it, beyond the rig's reach too
+          If(everyStill, () => {
+            claimFound.assign(true)
+            claimRead.assign(point)
+            claimRow0.assign(vec3(1, 0, 0))
+            claimRow1.assign(vec3(0, 1, 0))
+            claimRow2.assign(vec3(0, 0, 1))
+            claimSide.assign(0)
+            claimParted.assign(false)
+            claimMeasure.assign(255)
+            claimSlope.assign(vec3(0))
+            claimFields.assign(fieldsAt(point))
+            claimStill.assign(true)
+            trackValid.assign(false)
+          }).Else(() => {
+            claimFound.assign(false)
+            const best = float(-1).toVar()
+            const carriedOn = bool(false).toVar()
+            const carriedSide = int(-1).toVar()
+            const cell = ivec3(floor(point.sub(latticeMin).div(latticeSpacing))).toVar()
+            const inLattice = all(vec3(cell).greaterThanEqual(vec3(0))).and(all(vec3(cell).lessThanEqual(lastLattice)))
+            // Four starts: the last step's answer carried on; where that stopped short, going on from where it stopped;
+            // then each of the lattice's two seeds, of a side other than the answer carried on, where that answer isn't
+            // flesh of its side
+            const goOn = bool(false).toVar()
+            const goOnFrom = vec3(0).toVar()
+            Loop(4, ({ i: attempt }) => {
+              const tried = bool(false).toVar()
+              const start = vec3(0).toVar()
+              const side = int(0).toVar()
+              const gathers = int(0).toVar()
+              If(attempt.equal(0), () => {
+                If(trackValid, () => {
+                  tried.assign(true)
+                  const toward = point.sub(lastPoint)
+                  start.assign(claimRead.add(held(vec3(dot(claimRow0, toward), dot(claimRow1, toward), dot(claimRow2, toward)), cellStep)))
+                  side.assign(claimSide)
+                  gathers.assign(warmGathers)
+                })
+              })
+                .ElseIf(attempt.equal(1), () => {
+                  If(goOn, () => {
+                    tried.assign(true)
+                    start.assign(goOnFrom)
+                    side.assign(claimSide)
+                    gathers.assign(resumedGathers)
+                  })
+                })
+                .ElseIf(best.lessThan(bodyShare).and(inLattice), () => {
+                const seed = bytesOf(lattice.load(ivec3(cell.x, cell.y, cell.z.add(attempt.sub(2).mul(latticeSize[2]))))).toVar()
+                If(seed.w.greaterThan(0), () => {
+                  const seedCell = ivec3(seed.x, seed.y, seed.z.add(seed.w.sub(1).mul(256))).toVar()
+                  side.assign(bytesOf(own.load(seedCell)).x.shiftRight(5))
+                  If(side.notEqual(carriedSide), () => {
+                    tried.assign(true)
+                    start.assign(fromCell.mul(vec4(vec3(seedCell), 1)).xyz)
+                    gathers.assign(coldGathers)
+                  })
+                })
+              })
+              If(tried, () => {
+                solve(point, start, side, gathers, attempt.greaterThan(1), attempt.equal(0))
+                If(attempt.equal(0).and(solved.not()).and(resumable), () => {
+                  goOn.assign(true)
+                  goOnFrom.assign(at)
+                })
+                If(solved, () => {
+                  // Where the blend moves nothing, it's read at the posed point itself, so the scan's pose reads just where
+                  // Motion none does
+                  const read = select(gStill, point, at).toVar()
+                  If(carriedOn.not(), () => {
+                    carriedOn.assign(true)
+                    keepTrack(side, read)
+                  })
+                  If(attempt.lessThan(2), () => {
+                    carriedSide.assign(side)
+                  })
+                  // It's its side's to read unless the side's flesh has ended at a parted wall
+                  If(gParted.not().or(gMeasure.greaterThanEqual(wallMiddle)), () => {
+                    const fields = fieldsAt(read).toVar()
+                    If(fields.x.greaterThan(best), () => {
+                      best.assign(fields.x)
+                      claimFound.assign(true)
+                      claimFields.assign(fields)
+                      keepTrack(side, read)
+                    })
+                  })
+                })
+              })
+            })
+            If(carriedOn.not(), () => {
+              trackValid.assign(false)
+            })
+          })
+          lastPoint.assign(point)
+          return {
+            found: claimFound,
+            read: claimRead,
+            rows: [claimRow0, claimRow1, claimRow2],
+            posed: point,
+            side: claimSide,
+            parted: claimParted,
+            measure: claimMeasure,
+            slope: claimSlope,
+            fields: claimFields,
+            still: claimStill,
+          }
+        },
+      }
+    },
+    restNear: (claim, point) => claim.read.add(carriedBy(claim.rows, point.sub(claim.posed))),
+    // Guarded, since a normal of no length, where a slope's reads agree, would give a NaN some GPUs carry into the pixel
+    posedNormal(rows, normal) {
+      const carried = rows[0].mul(normal.x).add(rows[1].mul(normal.y)).add(rows[2].mul(normal.z)).toVar()
+      return carried.div(max(length(carried), 1e-6))
+    },
+    restDirection: (rows, direction) => carriedBy(rows, direction),
+    cutField(rest) {
+      // Sagittal keeps x at or above its plane, the box's least x; Axial and Coronal keep y and z at or below theirs
+      const inside = mix(vec3(farFromCuts), vec3(rest.x.sub(cutMin.x), cutMax.y.sub(rest.y), cutMax.z.sub(rest.z)), openCuts).toVar()
+      const distance = min(min(inside.x, inside.y), inside.z)
+      const outward = vec3(0, 0, 1).toVar()
+      If(inside.x.lessThanEqual(inside.y).and(inside.x.lessThanEqual(inside.z)), () => {
+        outward.assign(vec3(-1, 0, 0))
+      }).ElseIf(inside.y.lessThanEqual(inside.z), () => {
+        outward.assign(vec3(0, 1, 0))
+      })
+      return { distance, outward }
+    },
+    measureNear: (claim, rest) => claim.measure.add(dot(claim.slope, rest.sub(claim.read))),
+    wallOutward(rest, side) {
+      // The measure's slope at the eight corners of a rig cell's cube about the point, from the wall field among the
+      // cells that record each place's nearest's pair, averaged, which is the slope of the field smoothed over the cube
+      const sum = vec3(0).toVar()
+      Loop(8, ({ i: corner }) => {
+        const offset = vec3(float(corner.bitAnd(1)), float(corner.shiftRight(1).bitAnd(1)), float(corner.shiftRight(2).bitAnd(1))).sub(0.5)
+        const p = rest.add(offset.mul(cellSize)).toVar()
+        const g = toCell.mul(vec4(p, 1)).xyz.sub(0.5).toVar()
+        const base = floor(g).toVar()
+        const f = g.sub(base).toVar()
+        const baseCell = ivec3(base).toVar()
+        const nearestCell = baseCell.add(ivec3(step(vec3(0.5), f))).toVar()
+        If(inGrid(nearestCell), () => {
+          const nearBytes = bytesOf(own.load(nearestCell)).toVar()
+          const nearChain = nearBytes.x.shiftRight(5).toVar()
+          const nearOther = nearBytes.y.shiftRight(5).toVar()
+          If(nearChain.notEqual(noCode).and(nearOther.notEqual(noCode)).and(nearChain.equal(side).or(nearOther.equal(side))), () => {
+            const pair = pairOf(nearChain, nearOther).toVar()
+            const wallSum = float(0).toVar()
+            const wallWeights = float(0).toVar()
+            const wallSlope = vec3(0).toVar()
+            const nearSlope = vec3(0).toVar()
+            Loop(8, ({ i: other }) => {
+              const o = ivec3(other.bitAnd(1), other.shiftRight(1).bitAnd(1), other.shiftRight(2).bitAnd(1)).toVar()
+              const cell = baseCell.add(o).toVar()
+              If(inGrid(cell), () => {
+                const bytes = bytesOf(own.load(cell)).toVar()
+                If(bytes.y.shiftRight(5).notEqual(noCode).and(pairOf(bytes.x.shiftRight(5), bytes.y.shiftRight(5)).equal(pair)), () => {
+                  const of = vec3(o)
+                  const w = mix(vec3(1).sub(f), f, of).toVar()
+                  const sign = of.mul(2).sub(1)
+                  const nearness = vec3(sign.x.mul(w.y).mul(w.z), sign.y.mul(w.x).mul(w.z), sign.z.mul(w.x).mul(w.y))
+                  const wall = float(bytes.w)
+                  wallSum.addAssign(w.x.mul(w.y).mul(w.z).mul(wall))
+                  wallWeights.addAssign(w.x.mul(w.y).mul(w.z))
+                  wallSlope.addAssign(nearness.mul(wall))
+                  nearSlope.addAssign(nearness)
+                })
+              })
+            })
+            const wall = wallSum.div(max(wallWeights, 1e-9))
+            const rising = select(nearChain.equal(side), side.lessThan(nearOther), side.lessThan(nearChain))
+            const slope = vec4(wallSlope.sub(nearSlope.mul(wall)).div(max(wallWeights, 1e-9)), 0).mul(toCell).xyz
+            sum.addAssign(select(rising, slope, slope.negate()))
+          })
+        })
+      })
+      // The measure rises into the side's flesh, so the way out is against its slope
+      return sum.negate().div(max(length(sum), 1e-6))
+    },
+    bind(body) {
+      const posed = body?.posed ?? null
+      rigid.bind(body)
+      if (posed === (bound?.body.posed ?? null) && body?.bounds === bound?.body.bounds) return
+      const ownTexture = posed?.textures.acquire('own')
+      const acrossTexture = posed?.textures.acquire('across')
+      unbind()
+      own.value = ownTexture ?? emptyOwn
+      across.value = acrossTexture ?? emptyAcross
+      settledTurns = -1
+      if (!body || !posed) return
+      const { file, placement } = posed
+      if (!latticeHolds(file.size)) throw new Error(`The blended read's lattice can't name every cell of a ${file.size.join(' × ')} rig`)
+      const mappings = cellMappings(file, placement)
+      let cached = sourcesOf.get(file)
+      if (!cached || cached.volume !== body.volume || cached.half.some((v, n) => v !== body.bounds.half[n]) || cached.center.some((v, n) => v !== placement.center[n])) {
+        // The body's cells, by the coverage of the level's voxel a cell's centre lies in
+        const { volume } = body
+        const toTexture = sceneToTexture(volume, body.bounds.center)
+        const uvw = new Vector3()
+        const [vx, vy, vz] = volume.size
+        const isBody = (centre: Vector3) => {
+          uvw.copy(centre).applyMatrix4(toTexture)
+          const i = Math.min(Math.max(Math.floor(uvw.x * vx), 0), vx - 1)
+          const j = Math.min(Math.max(Math.floor(uvw.y * vy), 0), vy - 1)
+          const k = Math.min(Math.max(Math.floor(uvw.z * vz), 0), vz - 1)
+          return volume.coverage[i + vx * (j + vy * k)] >= bodyByte
+        }
+        cached = { volume, half: body.bounds.half, center: placement.center, sources: latticeSources(file, mappings, body.bounds.half, isBody) }
+        sourcesOf.set(file, cached)
+      }
+      const least = Math.min(...file.spacing)
+      bound = { body, file, sources: cached.sources, cellStep: least }
+      toCell.value.copy(mappings.toCell)
+      fromCell.value.copy(mappings.fromCell)
+      lastCell.value.set(file.size[0] - 1, file.size[1] - 1, file.size[2] - 1)
+      const e = mappings.fromCell.elements
+      cellSize.value.set(Math.hypot(e[0], e[4], e[8]), Math.hypot(e[1], e[5], e[9]), Math.hypot(e[2], e[6], e[10]))
+      cellStep.value = least
+    },
+    setCuts(box) {
+      rigid.setCuts(box)
+      cutMin.value.fromArray(box.min)
+      cutMax.value.fromArray(box.max)
+      const half = bound?.body.bounds.half
+      if (half) openCuts.value.set(box.min[0] > -half[0] ? 1 : 0, box.max[1] < half[1] ? 1 : 0, box.max[2] < half[2] ? 1 : 0)
+    },
+    pose() {
+      if (!bound) return false
+      const changed = rigid.pose()
+      if (!changed && settledTurns >= 0) return false
+      blendPoseNow = blendPose(rigid.skinning, blendPoseNow)
+      bakeLattice(lattice2, frames, rigid.frames, bound.sources, blendPoseNow, bound.cellStep)
+      packLattice(lattice2, bound.file.size, latticeData)
+      latticeTexture.needsUpdate = true
+      rigid.setBlendedBoxes(frames.boxes)
+      still.value = blendPoseNow.still
+      everyStill.value = blendPoseNow.still === (1 << jointNames.length) - 1
+      latticeMin.value.fromArray(lattice2.min)
+      latticeSpacing.value.fromArray(lattice2.spacing)
+      boundsMin.value.fromArray(frames.bounds.min)
+      boundsMax.value.fromArray(frames.bounds.max)
+      settledTurns = bound.body.posed?.turns ?? 0
+      return true
+    },
+    dispose() {
+      unbind()
+      rigid.dispose()
+      emptyOwn.dispose()
+      emptyAcross.dispose()
+      latticeTexture.dispose()
+    },
+  }
+}

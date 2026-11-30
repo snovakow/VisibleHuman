@@ -116,3 +116,26 @@ export function jointSceneBoxes(grid: RigGrid, boxes: readonly (CellBox | null)[
     return { min: [min[0], min[1], min[2]], max: [max[0], max[1], max[2]] }
   })
 }
+
+// The two texels each cell gives the blended read, four bytes each, in the file's index order. The first, which every
+// gather fetches: the first joint with the cell's chain and the second joint with the chain across its nearest wall,
+// each packed as the owner byte packs a joint and a chain, then the first joint's share and the wall field. The second,
+// fetched only for a cell across a wall from the side read: the joints and the share of the flesh beside the wall on
+// the far side, as a vertex there is skinned, and a byte unused
+export function cellTexels(cells: RigCells): { own: Uint8Array<ArrayBuffer>; across: Uint8Array<ArrayBuffer> } {
+  const count = cells.chain.length
+  const own = new Uint8Array(count * 4)
+  const across = new Uint8Array(count * 4)
+  const code = (chain: number) => (chain === noChain ? noOwnerChain : chain)
+  for (let n = 0; n < count; n++) {
+    const none = cells.chain[n] === noChain
+    own[n * 4] = none ? noOwnerJoint | (noOwnerChain << jointBits) : cells.jointA[n] | (code(cells.chain[n]) << jointBits)
+    own[n * 4 + 1] = none ? noOwnerJoint | (noOwnerChain << jointBits) : cells.jointB[n] | (code(cells.otherChain[n]) << jointBits)
+    own[n * 4 + 2] = cells.weight[n]
+    own[n * 4 + 3] = cells.wall[n]
+    across[n * 4] = cells.otherJointA[n]
+    across[n * 4 + 1] = cells.otherJointB[n]
+    across[n * 4 + 2] = cells.otherWeight[n]
+  }
+  return { own, across }
+}
