@@ -72,7 +72,8 @@ import { hitDepth, rayQuad } from '../rayQuad.ts'
 // the skin, and the cuts are a third field, how far the point lies inside them in the scan, crossed and halved as the
 // skin and the bone are. The reads about a crossing are made in the scan along the ray as the blend's slope at the
 // step inside the surface takes it there, and the surface's normal, the cut face's among them, is carried back out by
-// that slope. The shadows still go through the rigid read, from where the blended read finds each surface
+// the joints' turns there, summed by their shares, as the surface style's skinned normals are. The shadows still go
+// through the rigid read, from where the blended read finds each surface
 
 // The skin lies where the coverage crosses the body decision, where the surface style meshes it too
 const skinIso = bodyCoverage / 255
@@ -555,12 +556,13 @@ export function raytrace(sampler: BodySampler, cue: DepthCue, posed?: PosedRead,
       // scan it read, the blend's slope's inverse there, the posed point, its side and that side's wall there. The
       // surface a crossing or a hit is on is one of the two, picked where it's read rather than copied, since every
       // value a pixel's shader keeps at once costs it on a GPU with few registers
-      type Frame = Pick<BlendClaim, 'found' | 'read' | 'rows' | 'posed' | 'side' | 'parted' | 'measure' | 'slope' | 'still'>
+      type Frame = Pick<BlendClaim, 'found' | 'read' | 'rows' | 'turn' | 'posed' | 'side' | 'parted' | 'measure' | 'slope' | 'still'>
       const t = tEnter.toVar()
       const lastFrame = {
         found: bool(false).toVar(),
         read: vec3(0).toVar(),
         rows: [vec3(0).toVar(), vec3(0).toVar(), vec3(0).toVar()] as const,
+        turn: [vec3(0).toVar(), vec3(0).toVar(), vec3(0).toVar()] as const,
         posed: vec3(0).toVar(),
         side: int(0).toVar(),
         parted: bool(false).toVar(),
@@ -572,6 +574,7 @@ export function raytrace(sampler: BodySampler, cue: DepthCue, posed?: PosedRead,
         found: bool(false).toVar(),
         read: vec3(0).toVar(),
         rows: [vec3(0).toVar(), vec3(0).toVar(), vec3(0).toVar()] as const,
+        turn: [vec3(0).toVar(), vec3(0).toVar(), vec3(0).toVar()] as const,
         posed: vec3(0).toVar(),
         side: int(0).toVar(),
         parted: bool(false).toVar(),
@@ -584,6 +587,7 @@ export function raytrace(sampler: BodySampler, cue: DepthCue, posed?: PosedRead,
         found: select(which, a.found, b.found),
         read: select(which, a.read, b.read),
         rows: [select(which, a.rows[0], b.rows[0]), select(which, a.rows[1], b.rows[1]), select(which, a.rows[2], b.rows[2])],
+        turn: [select(which, a.turn[0], b.turn[0]), select(which, a.turn[1], b.turn[1]), select(which, a.turn[2], b.turn[2])],
         posed: select(which, a.posed, b.posed),
         side: select(which, a.side, b.side),
         parted: select(which, a.parted, b.parted),
@@ -591,11 +595,11 @@ export function raytrace(sampler: BodySampler, cue: DepthCue, posed?: PosedRead,
         slope: select(which, a.slope, b.slope),
         still: select(which, a.still, b.still),
       })
-      // A point near a frame's taken into the scan, and a way out of a surface there carried out to the posed scene, by
-      // the frame's slope, or left as they are where the blend moves nothing, so that the scan's pose traces just where
-      // Motion none does
+      // A point near a frame's taken into the scan by the frame's slope, and a way out of a surface there carried out to
+      // the posed scene by the frame's turns, or left as they are where the blend moves nothing, so that the scan's pose
+      // traces just where Motion none does
       const restOf = (frame: Frame, point: Node<'vec3'>) => select(frame.still, point, blended.restNear(frame, point))
-      const posedOutward = (frame: Frame, normal: Node<'vec3'>) => select(frame.still, normal, blended.posedNormal(frame.rows, normal))
+      const posedOutward = (frame: Frame, normal: Node<'vec3'>) => select(frame.still, normal, blended.posedNormal(frame.turn, normal))
       // The skin's and the bone's fields at a point of the scan as a frame's side holds them: where its wall has parted,
       // its flesh ends at the wall, by the frame's measure carried to the point
       const tissueAt = (frame: Frame, rest: Node<'vec3'>) => {
@@ -665,12 +669,16 @@ export function raytrace(sampler: BodySampler, cue: DepthCue, posed?: PosedRead,
         const nextPoint = at(tNext).toVar()
         const fields = vec2(0).toVar()
         If(reading, () => {
-          const claim = blendedRay.step(nextPoint)
+          blendedRay.step(nextPoint)
+          const { claim } = blendedRay
           nextFrame.found.assign(claim.found)
           nextFrame.read.assign(claim.read)
           nextFrame.rows[0].assign(claim.rows[0])
           nextFrame.rows[1].assign(claim.rows[1])
           nextFrame.rows[2].assign(claim.rows[2])
+          nextFrame.turn[0].assign(claim.turn[0])
+          nextFrame.turn[1].assign(claim.turn[1])
+          nextFrame.turn[2].assign(claim.turn[2])
           nextFrame.posed.assign(claim.posed)
           nextFrame.side.assign(claim.side)
           nextFrame.parted.assign(claim.parted)
@@ -697,6 +705,9 @@ export function raytrace(sampler: BodySampler, cue: DepthCue, posed?: PosedRead,
           nextFrame.rows[0].assign(lastFrame.rows[0])
           nextFrame.rows[1].assign(lastFrame.rows[1])
           nextFrame.rows[2].assign(lastFrame.rows[2])
+          nextFrame.turn[0].assign(lastFrame.turn[0])
+          nextFrame.turn[1].assign(lastFrame.turn[1])
+          nextFrame.turn[2].assign(lastFrame.turn[2])
           nextFrame.posed.assign(nextPoint)
           nextFrame.side.assign(lastFrame.side)
           nextFrame.parted.assign(lastFrame.parted)
@@ -808,6 +819,9 @@ export function raytrace(sampler: BodySampler, cue: DepthCue, posed?: PosedRead,
         lastFrame.rows[0].assign(nextFrame.rows[0])
         lastFrame.rows[1].assign(nextFrame.rows[1])
         lastFrame.rows[2].assign(nextFrame.rows[2])
+        lastFrame.turn[0].assign(nextFrame.turn[0])
+        lastFrame.turn[1].assign(nextFrame.turn[1])
+        lastFrame.turn[2].assign(nextFrame.turn[2])
         lastFrame.posed.assign(nextPoint)
         lastFrame.side.assign(nextFrame.side)
         lastFrame.parted.assign(nextFrame.parted)

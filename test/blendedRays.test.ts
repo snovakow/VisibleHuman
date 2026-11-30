@@ -8,6 +8,7 @@ import {
   blendCells,
   blendedStretch,
   blendPose,
+  carryNormal,
   createAnswer,
   createBlendedRay,
   createBlendFrames,
@@ -186,6 +187,52 @@ void test('the gather blends the eight cells about a point as the surface skins 
   assert.equal(most, 4, 'no point kept the most joints a place takes')
 })
 
+void test("a surface's normal is carried by the joints' turns summed by their shares, as the surface's skinning carries its own", (t) => {
+  const pose = posingOf(bentPose())
+  const gathered = createGathered()
+  const carried = new Vector3()
+  const bySlope = new Vector3()
+  // Ways out of a surface, one along each axis and one askew
+  const normals = [new Vector3(1, 0, 0), new Vector3(0, 1, 0), new Vector3(0, 0, 1), new Vector3(0.48, -0.6, 0.64)]
+  let checked = 0
+  let shared = 0
+  let apart = 0
+  let widest = 0
+  for (let n = 0; n < file.cells.chain.length; n += 97) {
+    if (file.cells.chain[n] === noChain) continue
+    const point = cellCentre(n).add(new Vector3(0.37, -0.21, 0.44).multiply(new Vector3(...file.spacing)))
+    const side = file.cells.chain[n]
+    const reference = sided(point, side)
+    if (!reference || !gather(cells, pose.blend, point, side, gathered)) continue
+    checked++
+    if (reference.joints.length > 1) shared++
+    for (const normal of normals) {
+      // As three's skinning carries a vertex's normal: by each joint's matrix, as a direction, summed by the shares
+      const expected = new Vector3()
+      reference.joints.forEach((joint, slot) => expected.addScaledVector(normal.clone().transformDirection(pose.matrices[joint]), reference.weights[slot]))
+      expected.normalize()
+      assert.ok(carryNormal(gathered.turn, normal, carried).distanceTo(expected) < 1e-9, `the normal is carried elsewhere at cell ${n}`)
+      assert.ok(Math.abs(carried.length() - 1) < 1e-12)
+      // Against the blend's whole slope, which carries it by its inverse's transpose
+      const inverse = gathered.inverse
+      bySlope
+        .set(
+          inverse[0] * normal.x + inverse[3] * normal.y + inverse[6] * normal.z,
+          inverse[1] * normal.x + inverse[4] * normal.y + inverse[7] * normal.z,
+          inverse[2] * normal.x + inverse[5] * normal.y + inverse[8] * normal.z,
+        )
+        .normalize()
+      const angle = (Math.acos(Math.min(1, Math.max(-1, carried.dot(bySlope)))) * 180) / Math.PI
+      widest = Math.max(widest, angle)
+      if (angle > 3) apart++
+    }
+  }
+  t.diagnostic(`${checked} points, ${shared} sharing joints; the whole slope would carry ${apart} of ${checked * normals.length} normals over 3° off, at most ${widest.toFixed(0)}°`)
+  assert.ok(checked > 15000 && shared > 5000, `only ${checked} points checked, ${shared} sharing joints`)
+  // Where one joint holds a point the two agree, and the test would prove nothing if they agreed everywhere
+  assert.ok(apart > 0)
+})
+
 void test("the wall the gather filters is the mesher's, among the cells that record the nearest's pair", () => {
   const pose = posingOf(scanPose(bound))
   const gathered = createGathered()
@@ -227,6 +274,8 @@ void test("at the scan's pose every sampled cell of the body is read as itself, 
     const { found, answer } = readThrough(pose, cameras[n % cameras.length], rest)
     assert.ok(found, 'nothing read')
     assert.ok(!answer.parted)
+    // And a normal there is carried as it is
+    assert.deepEqual([...answer.turn], [1, 0, 0, 0, 1, 0, 0, 0, 1])
     // The read is the step's own point, which the ray's arithmetic puts on the cell's centre but for its rounding
     assert.ok(answer.read.distanceTo(rest) < 1e-9, `read ${answer.read.distanceTo(rest)} mm away`)
   })

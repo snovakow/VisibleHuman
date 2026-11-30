@@ -1,6 +1,5 @@
 import { Vector3 } from 'three'
 import {
-  bool,
   Break,
   clamp,
   dot,
@@ -130,7 +129,8 @@ export interface VolumeMarch {
 // The march of the body a sampler reads, darkened with depth by the cue, posed by the rigid read or the blended one
 // where one is given, whose sampler must read the coverage too, to tell apart two parts that claim one point. Blended,
 // a step reads the scan where the blend of the joints about it carries it onto the step's point, the cuts acting there,
-// and its shading's slope, read about that point, is carried out to the posed scene by the blend's own slope
+// and its shading's slope, read about that point, is carried out to the posed scene by the joints' turns there, summed
+// by their shares, as the surface style's skinned normals are
 export function volumeMarch(sampler: BodySampler, depthCue: DepthCue, posed?: PosedRead, blended?: BlendedRead): VolumeMarch {
   // A voxel's size along the scene's x, y and z, in millimetres, for the shading's differences
   const { voxel } = sampler
@@ -203,27 +203,22 @@ export function volumeMarch(sampler: BodySampler, depthCue: DepthCue, posed?: Po
       let texel: Node<'vec4'>
       let at: Node<'vec3'> = p
       let towardCamera: Node<'vec3'> = toCamera
-      // Blended, the slope's normal is carried out to the posed scene by the blend's slope at the step
+      // Blended, the slope's normal is carried out to the posed scene by the joints' turns at the step
       let carry: ((normal: Node<'vec3'>) => Node<'vec3'>) | undefined
       if (blended && blendedRay) {
         texel = vec4(0).toVar()
-        const rest = vec3(0).toVar()
-        const rows = [vec3(0).toVar(), vec3(0).toVar(), vec3(0).toVar()] as const
-        const still = bool(true).toVar()
+        // The step's claim is read where it stands, the ray's own: a step that reads nothing shows nothing, so its
+        // shading, which alone reads about the claim's point, isn't reached with a claim left from the step before
+        const { claim } = blendedRay
         If(t.greaterThanEqual(blendedRay.from), () => {
-          const claim = blendedRay.step(p)
+          blendedRay.step(p)
           If(claim.found.and(blended.cutField(claim.read).distance.greaterThanEqual(0)), () => {
             texel.assign(sampler.texelAt(claim.read))
           })
-          rest.assign(claim.read)
-          rows[0].assign(claim.rows[0])
-          rows[1].assign(claim.rows[1])
-          rows[2].assign(claim.rows[2])
-          still.assign(claim.still)
         })
-        at = rest
+        at = claim.read
         // Where the blend moves nothing the slope's normal is the posed one already, as Motion none reads it
-        carry = (normal) => select(still, normal, blended.posedNormal([rows[0], rows[1], rows[2]], normal))
+        carry = (normal) => select(claim.still, normal, blended.posedNormal(claim.turn, normal))
       } else if (posed && ray) {
         const claim = posed.claim(ray, t, p, (rest) => sampler.coverageAt(rest), true)
         texel = vec4(0).toVar()

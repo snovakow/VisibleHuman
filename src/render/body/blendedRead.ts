@@ -42,13 +42,15 @@ import { emptyTexture } from './textures.ts'
 // far the blend carries each joint's flesh, bound the stretch of a ray the blended read looks along
 
 // What a step of a ray finds: whether any side's flesh is there, the point of the scan read, the inverse of the
-// blend's slope there, row by row, which carries a direction or the ray between the scan and the posed scene; the
-// posed point; its side, whether the wall the side is party to there has parted, and the side's measure of the wall and
-// its slope, from 0 to 255 and per millimetre; and the fields the reader's function read at the point
+// blend's slope there, row by row, which takes a point or the ray from the posed scene into the scan; the joints' turns
+// there summed by their shares, column by column, which carry a surface's normal out to the posed scene; the posed
+// point; its side, whether the wall the side is party to there has parted, and the side's measure of the wall and its
+// slope, from 0 to 255 and per millimetre; and the fields the reader's function read at the point
 export interface BlendClaim {
   found: Node<'bool'>
   read: Node<'vec3'>
   rows: readonly [Node<'vec3'>, Node<'vec3'>, Node<'vec3'>]
+  turn: readonly [Node<'vec3'>, Node<'vec3'>, Node<'vec3'>]
   posed: Node<'vec3'>
   side: Node<'int'>
   parted: Node<'bool'>
@@ -60,13 +62,32 @@ export interface BlendClaim {
   still: Node<'bool'>
 }
 
+// What a gather of the eight rig cells about a point of the scan finds, for a side's flesh: whether any of them is in
+// the body's reach; where the blend carries the point; the inverse of the blend's slope there, row by row, and the
+// joints' turns summed by their shares, column by column; whether every joint is still; and whether the side's wall has
+// parted there, with the side's measure of it and its slope
+interface Gathering {
+  found: Node<'bool'>
+  posed: Node<'vec3'>
+  rows: BlendClaim['rows']
+  turn: BlendClaim['turn']
+  still: Node<'bool'>
+  parted: Node<'bool'>
+  measure: Node<'float'>
+  slope: Node<'vec3'>
+}
+
 export interface BlendedRay {
   // The stretch of the ray the read may find flesh on
   from: Node<'float'>
   to: Node<'float'>
-  // Reads the posed point a step of the ray reaches; called once in the shader, in the loop that steps, since it
-  // carries the last step's answer on to the next
-  step(point: Node<'vec3'>): BlendClaim
+  // What the last step read. The claim is the ray's own, made with it, so that what follows a step in the shader reads
+  // it whole: a step is made inside the loop that steps, whose body three runs only as it builds the shader, after
+  // everything outside it has been written
+  claim: BlendClaim
+  // Reads the posed point a step of the ray reaches, into the claim; called once in the shader, in the loop that steps,
+  // since it carries the last step's answer on to the next
+  step(point: Node<'vec3'>): void
 }
 
 export interface BlendedRead {
@@ -82,9 +103,11 @@ export interface BlendedRead {
   // marches, since it declares the ray's variables there
   ray(origin: Node<'vec3'>, direction: Node<'vec3'>, tEnter: Node<'float'>, tExit: Node<'float'>, fieldsAt: (rest: Node<'vec3'>) => Node<'vec2'>): BlendedRay
   // A point of the posed scene near a claim taken into the scan by the claim's slope, and a way out of a surface in the
-  // scan carried out to the posed scene, as a surface's normal is, by the slope's inverse transposed
+  // scan carried out to the posed scene by the claim's turns, the joints' summed by their shares, as the surface's
+  // skinning carries a vertex's normal. The slope itself, which takes in how the shares change from one rig cell to the
+  // next, would light the skin in straight-edged patches wherever a joint that has turned enters or leaves a cell's two
   restNear(claim: Pick<BlendClaim, 'read' | 'rows' | 'posed'>, point: Node<'vec3'>): Node<'vec3'>
-  posedNormal(rows: BlendClaim['rows'], normal: Node<'vec3'>): Node<'vec3'>
+  posedNormal(turn: BlendClaim['turn'], normal: Node<'vec3'>): Node<'vec3'>
   // A direction of the posed scene taken into the scan, as the rows carry the ray
   restDirection(rows: BlendClaim['rows'], direction: Node<'vec3'>): Node<'vec3'>
   // How far a point of the scan lies inside the cuts that are open, in millimetres, a very great distance while none
@@ -203,6 +226,9 @@ export function createBlendedRead(): BlendedRead {
       const claimRow0 = vec3(0).toVar()
       const claimRow1 = vec3(0).toVar()
       const claimRow2 = vec3(0).toVar()
+      const claimTurn0 = vec3(0).toVar()
+      const claimTurn1 = vec3(0).toVar()
+      const claimTurn2 = vec3(0).toVar()
       const claimSide = int(0).toVar()
       const claimParted = bool(false).toVar()
       const claimMeasure = float(0).toVar()
@@ -212,16 +238,6 @@ export function createBlendedRead(): BlendedRead {
       // Whether a solve came within the tolerance, its answer then being its last gather's findings, read at the point
       // it gathered, which it leaves where it was
       const solved = bool(false).toVar()
-      // A gather's findings
-      const gFound = bool(false).toVar()
-      const gPosed = vec3(0).toVar()
-      const gRow0 = vec3(0).toVar()
-      const gRow1 = vec3(0).toVar()
-      const gRow2 = vec3(0).toVar()
-      const gStill = bool(false).toVar()
-      const gParted = bool(false).toVar()
-      const gMeasure = float(0).toVar()
-      const gSlope = vec3(0).toVar()
       // The count of the bits set in a mask of joints, which GLSL ES 3.0 has no function for
       const bitsIn = (joints: Node<'int'>) => {
         const a = joints.sub(joints.shiftRight(1).bitAnd(0x55555555)).toVar()
@@ -231,8 +247,10 @@ export function createBlendedRead(): BlendedRead {
 
       // The gather at a point of the scan for a side's flesh, as gather in blendedRays.ts makes it. The nearest cell's
       // texel is fetched first, since the wall is filtered among the cells that record its pair, and serves its turn
-      // among the eight; each value the gather holds at once is one fewer for the GPU to keep about the ray. Each
-      // cell's two joints are summed into two joints held in hand, by their shares and their shares' slopes along the
+      // among the eight; each value the gather holds at once is one fewer for the GPU to keep about the ray, and its
+      // findings are the gather's own, made afresh at each, so that none is kept from one step of the ray to the next
+      // but what the claim takes: a value held across the loops cost this read a tenth of a frame apiece on the GPU it
+      // was first measured on. Each cell's two joints are summed into two joints held in hand, by their shares and their shares' slopes along the
       // cells' axes, and a joint held is carried into the blend's sums when a third turns up and at the end: its matrix
       // by its share, and its image of the point by its share's slope. The sums are each joint's share's, so a joint
       // carried in twice counts as it would once. Where the eight cells name more than the four joints a place keeps,
@@ -245,7 +263,19 @@ export function createBlendedRead(): BlendedRead {
       const byteOf = (word: Node<'int'>, n: number) => word.shiftRight(8 * n).bitAnd(255)
       // A cell beyond the grid reads as one beyond the body's reach
       const noCell = 0xffff
-      const gatherAt = (rest: Node<'vec3'>, side: Node<'int'>) => {
+      const gatherAt = (rest: Node<'vec3'>, side: Node<'int'>): Gathering => {
+        const gFound = bool(false).toVar()
+        const gPosed = vec3(0).toVar()
+        const gRow0 = vec3(0).toVar()
+        const gRow1 = vec3(0).toVar()
+        const gRow2 = vec3(0).toVar()
+        const gTurn0 = vec3(0).toVar()
+        const gTurn1 = vec3(0).toVar()
+        const gTurn2 = vec3(0).toVar()
+        const gStill = bool(false).toVar()
+        const gParted = bool(false).toVar()
+        const gMeasure = float(0).toVar()
+        const gSlope = vec3(0).toVar()
         const g = toCell.mul(vec4(rest, 1)).xyz.sub(0.5).toVar()
         const base = floor(g).toVar()
         const f = g.sub(base).toVar()
@@ -467,6 +497,10 @@ export function createBlendedRead(): BlendedRead {
           gRow0.assign(r0.mul(inverse))
           gRow1.assign(cross(c2, c0).mul(inverse))
           gRow2.assign(cross(c0, c1).mul(inverse))
+          // The joints' turns by their shares alone, which carry a normal
+          gTurn0.assign(turn0.div(total))
+          gTurn1.assign(turn1.div(total))
+          gTurn2.assign(turn2.div(total))
 
           // The side's measure of the wall, and whether its two sides have parted
           gParted.assign(false)
@@ -498,28 +532,39 @@ export function createBlendedRead(): BlendedRead {
               gParted.assign(length(beside.sub(blended)).greaterThan(partedBy))
             })
         })
+        return { found: gFound, posed: gPosed, rows: [gRow0, gRow1, gRow2], turn: [gTurn0, gTurn1, gTurn2], still: gStill, parted: gParted, measure: gMeasure, slope: gSlope }
       }
 
       // Newton's steps toward the point of the scan a side's blend carries onto a posed point
       const at = vec3(0).toVar()
       // Where a start stopped short, with its last gather in the flesh, the point it would go on from
       const resumable = bool(false).toVar()
-      const solve = (point: Node<'vec3'>, start: Node<'vec3'>, side: Node<'int'>, gathers: Node<'int'>, stall: Node<'bool'>, resumes: Node<'bool'>) => {
+      // What's made of the gather that settles a solve is made there, in the solve's own loop, where its findings are
+      const solve = (
+        point: Node<'vec3'>,
+        start: Node<'vec3'>,
+        side: Node<'int'>,
+        gathers: Node<'int'>,
+        stall: Node<'bool'>,
+        resumes: Node<'bool'>,
+        settled: (gathering: Gathering) => void,
+      ) => {
         solved.assign(false)
         resumable.assign(false)
         at.assign(start)
         const nearestMiss = float(1e9).toVar()
         const failing = int(0).toVar()
         Loop({ start: int(0), end: gathers, type: 'int', condition: '<' }, ({ i: n }) => {
-          gatherAt(at, side)
-          If(gFound.not(), () => {
+          const gathering = gatherAt(at, side)
+          If(gathering.found.not(), () => {
             Break()
           })
-          const residual = point.sub(gPosed).toVar()
+          const residual = point.sub(gathering.posed).toVar()
           const miss = length(residual).toVar()
           // Within the finer tolerance, or within the coarser where the budget is spent and no start follows
           If(miss.lessThan(refineTolerance).or(miss.lessThan(blendTolerance).and(n.equal(gathers.sub(1))).and(resumes.not())), () => {
             solved.assign(true)
+            settled(gathering)
             Break()
           })
           failing.assign(select(miss.greaterThan(nearestMiss.mul(stalled)), failing.add(1), int(0)))
@@ -527,25 +572,29 @@ export function createBlendedRead(): BlendedRead {
             Break()
           })
           nearestMiss.assign(min(nearestMiss, miss))
-          at.addAssign(held(vec3(dot(gRow0, residual), dot(gRow1, residual), dot(gRow2, residual)), cellStep))
+          const [row0, row1, row2] = gathering.rows
+          at.addAssign(held(vec3(dot(row0, residual), dot(row1, residual), dot(row2, residual)), cellStep))
           If(n.equal(gathers.sub(1)), () => {
             resumable.assign(true)
           })
         })
       }
 
-      // The solve's answer, read at a point, kept as the claim, for the next step to start from and, where found, to read
-      const keepTrack = (side: Node<'int'>, read: Node<'vec3'>) => {
+      // A solve's answer, read at a point, kept as the claim, for the next step to start from and, where found, to read
+      const keepTrack = (gathering: Gathering, side: Node<'int'>, read: Node<'vec3'>) => {
         trackValid.assign(true)
         claimRead.assign(read)
-        claimRow0.assign(gRow0)
-        claimRow1.assign(gRow1)
-        claimRow2.assign(gRow2)
+        claimRow0.assign(gathering.rows[0])
+        claimRow1.assign(gathering.rows[1])
+        claimRow2.assign(gathering.rows[2])
+        claimTurn0.assign(gathering.turn[0])
+        claimTurn1.assign(gathering.turn[1])
+        claimTurn2.assign(gathering.turn[2])
         claimSide.assign(side)
-        claimParted.assign(gParted)
-        claimMeasure.assign(gMeasure)
-        claimSlope.assign(gSlope)
-        claimStill.assign(gStill)
+        claimParted.assign(gathering.parted)
+        claimMeasure.assign(gathering.measure)
+        claimSlope.assign(gathering.slope)
+        claimStill.assign(gathering.still)
       }
 
       return {
@@ -553,6 +602,20 @@ export function createBlendedRead(): BlendedRead {
         // and some of the body's coverage lies beyond every joint's box, where the rig's reach ends
         from: select(everyStill, tEnter, mask.from),
         to: select(everyStill, tExit, mask.to),
+        // The posed point is the last step's, which the step leaves in hand for the next
+        claim: {
+          found: claimFound,
+          read: claimRead,
+          rows: [claimRow0, claimRow1, claimRow2],
+          turn: [claimTurn0, claimTurn1, claimTurn2],
+          posed: lastPoint,
+          side: claimSide,
+          parted: claimParted,
+          measure: claimMeasure,
+          slope: claimSlope,
+          fields: claimFields,
+          still: claimStill,
+        },
         step(point) {
           // Where no joint has moved, as at the scan's pose, every point is where the scan holds it, and is read there,
           // as Motion none reads it, beyond the rig's reach too
@@ -562,6 +625,9 @@ export function createBlendedRead(): BlendedRead {
             claimRow0.assign(vec3(1, 0, 0))
             claimRow1.assign(vec3(0, 1, 0))
             claimRow2.assign(vec3(0, 0, 1))
+            claimTurn0.assign(vec3(1, 0, 0))
+            claimTurn1.assign(vec3(0, 1, 0))
+            claimTurn2.assign(vec3(0, 0, 1))
             claimSide.assign(0)
             claimParted.assign(false)
             claimMeasure.assign(255)
@@ -616,32 +682,31 @@ export function createBlendedRead(): BlendedRead {
                 })
               })
               If(tried, () => {
-                solve(point, start, side, gathers, attempt.greaterThan(1), attempt.equal(0))
-                If(attempt.equal(0).and(solved.not()).and(resumable), () => {
-                  goOn.assign(true)
-                  goOnFrom.assign(at)
-                })
-                If(solved, () => {
+                solve(point, start, side, gathers, attempt.greaterThan(1), attempt.equal(0), (gathering) => {
                   // Where the blend moves nothing, it's read at the posed point itself, so the scan's pose reads just where
                   // Motion none does
-                  const read = select(gStill, point, at).toVar()
+                  const read = select(gathering.still, point, at).toVar()
                   If(carriedOn.not(), () => {
                     carriedOn.assign(true)
-                    keepTrack(side, read)
+                    keepTrack(gathering, side, read)
                   })
                   If(attempt.lessThan(2), () => {
                     carriedSide.assign(side)
                   })
                   // It's its side's to read unless the side's flesh has ended at a parted wall
-                  If(gParted.not().or(gMeasure.greaterThanEqual(wallMiddle)), () => {
+                  If(gathering.parted.not().or(gathering.measure.greaterThanEqual(wallMiddle)), () => {
                     const fields = fieldsAt(read).toVar()
                     If(fields.x.greaterThan(best), () => {
                       best.assign(fields.x)
                       claimFound.assign(true)
                       claimFields.assign(fields)
-                      keepTrack(side, read)
+                      keepTrack(gathering, side, read)
                     })
                   })
+                })
+                If(attempt.equal(0).and(solved.not()).and(resumable), () => {
+                  goOn.assign(true)
+                  goOnFrom.assign(at)
                 })
               })
             })
@@ -650,25 +715,13 @@ export function createBlendedRead(): BlendedRead {
             })
           })
           lastPoint.assign(point)
-          return {
-            found: claimFound,
-            read: claimRead,
-            rows: [claimRow0, claimRow1, claimRow2],
-            posed: point,
-            side: claimSide,
-            parted: claimParted,
-            measure: claimMeasure,
-            slope: claimSlope,
-            fields: claimFields,
-            still: claimStill,
-          }
         },
       }
     },
     restNear: (claim, point) => claim.read.add(carriedBy(claim.rows, point.sub(claim.posed))),
     // Guarded, since a normal of no length, where a slope's reads agree, would give a NaN some GPUs carry into the pixel
-    posedNormal(rows, normal) {
-      const carried = rows[0].mul(normal.x).add(rows[1].mul(normal.y)).add(rows[2].mul(normal.z)).toVar()
+    posedNormal(turn, normal) {
+      const carried = turn[0].mul(normal.x).add(turn[1].mul(normal.y)).add(turn[2].mul(normal.z)).toVar()
       return carried.div(max(length(carried), 1e-6))
     },
     restDirection: (rows, direction) => carriedBy(rows, direction),

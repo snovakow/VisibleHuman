@@ -112,8 +112,10 @@ export function blendPose(matrices: readonly Matrix4[], into?: BlendPose): Blend
 }
 
 // What a gather of the eight cells about a point of the scan finds, for flesh of one side: the joints kept and their
-// shares, which make a whole, as skinningAtSource gives them; the point the blend carries it to and the inverse of the
-// blend's slope there, row by row; whether every joint kept is still, so that the blend moves nothing; the nearest
+// shares, which make a whole, as skinningAtSource gives them; the point the blend carries it to, the blend's slope
+// there and its inverse, row by row, and the joints' turns summed by their shares, which is the slope less what the
+// shares' own slopes add, and what carries a surface's normal out to the posed scene, as the surface's skinning carries
+// its own; whether every joint kept is still, so that the blend moves nothing; the nearest
 // cell's chain and the chain across its wall; the side's measure of the wall there, as sideMeasure gives it from the
 // wall field filtered among the cells that record the nearest's pair, from 0 to 255, and its slope in the scene; and,
 // where the nearest records a wall the side is party to, whether the wall's two sides have parted there, by where the
@@ -126,6 +128,7 @@ export interface Gathered {
   posed: Vector3
   slope: Float64Array
   inverse: Float64Array
+  turn: Float64Array
   still: boolean
   nearChain: number
   nearOther: number
@@ -145,6 +148,7 @@ export function createGathered(): Gathered {
     posed: new Vector3(),
     slope: new Float64Array(9),
     inverse: new Float64Array(9),
+    turn: new Float64Array(9),
     still: false,
     nearChain: noCode,
     nearOther: noCode,
@@ -327,13 +331,14 @@ export function gather(cells: BlendCells, pose: BlendPose, rest: Vector3, side: 
   // The slope: each joint's turn by its share, and each joint's image of the point less the blend's, times the slope
   // of its share, which the cells' axes give and the mapping to them turns into the scene's
   const t = cells.toCell.elements
-  const slope = out.slope
+  const { slope, turn } = out
   slope.fill(0)
+  turn.fill(0)
   for (let n = 0; n < count; n++) {
     const slot = keptSlot[n]
     const m = slotJoint[slot] * 16
     const w = out.weights[n]
-    for (let row = 0; row < 3; row++) for (let column = 0; column < 3; column++) slope[row * 3 + column] += w * matrices[m + column * 4 + row]
+    for (let row = 0; row < 3; row++) for (let column = 0; column < 3; column++) turn[row * 3 + column] += w * matrices[m + column * 4 + row]
     const sx = slotSlope[slot * 3]
     const sy = slotSlope[slot * 3 + 1]
     const sz = slotSlope[slot * 3 + 2]
@@ -353,6 +358,7 @@ export function gather(cells: BlendCells, pose: BlendPose, rest: Vector3, side: 
     slope[7] += dz * ay
     slope[8] += dz * az
   }
+  for (let n = 0; n < 9; n++) slope[n] += turn[n]
   invert3(slope, out.inverse)
 
   // The side's measure of the wall, from the wall field among the cells that record the nearest's pair, and whether
@@ -419,8 +425,9 @@ function invert3(m: Float64Array, into: Float64Array) {
   into[8] = (m[0] * m[4] - m[1] * m[3]) * s
 }
 
-// An answer: the point of the scan last gathered, where its blend carries it and the inverse of its slope there, and
-// the point read, the one gathered or, where the blend moves nothing, the posed point; the side; the greatest joint; whether the nearest cell
+// An answer: the point of the scan last gathered, where its blend carries it, the inverse of its slope there and the
+// joints' turns summed by their shares, and the point read, the one gathered or, where the blend moves nothing, the
+// posed point; the side; the greatest joint; whether the nearest cell
 // records a wall the side is party to and whether its two sides have parted there; whether the point is the side's to
 // read, which it is unless the side's flesh has ended at a parted wall; and the side's measure and its slope, for the
 // reads about a hit
@@ -429,6 +436,7 @@ export interface Answer {
   gathered: Vector3
   posed: Vector3
   inverse: Float64Array
+  turn: Float64Array
   read: Vector3
   side: number
   joint: number
@@ -445,6 +453,7 @@ export function createAnswer(): Answer {
     gathered: new Vector3(),
     posed: new Vector3(),
     inverse: new Float64Array(9),
+    turn: new Float64Array(9),
     read: new Vector3(),
     side: 0,
     joint: 0,
@@ -461,6 +470,7 @@ export function copyAnswer(from: Answer, to: Answer) {
   to.gathered.copy(from.gathered)
   to.posed.copy(from.posed)
   to.inverse.set(from.inverse)
+  to.turn.set(from.turn)
   to.read.copy(from.read)
   to.side = from.side
   to.joint = from.joint
@@ -486,6 +496,22 @@ function stepToward(inverse: Float64Array, toward: Vector3, longest: number, int
   const length = into.length()
   if (length > longest) into.multiplyScalar(longest / length)
   return into
+}
+
+// A surface's way out, in the scan, carried out to the posed scene by an answer's turns: each joint's turn of it summed
+// by the joints' shares and made a unit again, which is how the surface's skinning carries a vertex's normal, so the
+// traced skin is lit as the skinned one is. The blend's whole slope would carry it otherwise: that takes in how the
+// shares change from place to place, which changes in steps from one rig cell to the next, and a skin lit by it shows
+// the cells as straight-edged patches wherever a joint that has turned enters or leaves a cell's two. Left as it is
+// where the turns make nothing of it
+export function carryNormal(turn: Float64Array, normal: Vector3, into: Vector3) {
+  into.set(
+    turn[0] * normal.x + turn[1] * normal.y + turn[2] * normal.z,
+    turn[3] * normal.x + turn[4] * normal.y + turn[5] * normal.z,
+    turn[6] * normal.x + turn[7] * normal.y + turn[8] * normal.z,
+  )
+  const length = into.length()
+  return length > 1e-6 ? into.divideScalar(length) : into.copy(normal)
 }
 
 // Newton's steps from a start toward the point of the scan a side's blend carries onto a posed point, at most so many
@@ -540,6 +566,7 @@ function settleAnswer(posed: Vector3, side: number, out: Answer) {
   out.gathered.copy(at)
   out.posed.copy(gathered.posed)
   out.inverse.set(gathered.inverse)
+  out.turn.set(gathered.turn)
   // Read where the last gather was, which it found the blend carries to within the tolerance, since a step further,
   // where the slope changes from cell to cell, can carry it further off; and where the blend moves nothing, at the
   // posed point itself, so that the scan's pose reads just where Motion none does
@@ -812,6 +839,7 @@ export function readStep(
     out.gathered.copy(posed)
     out.posed.copy(posed)
     out.inverse.set([1, 0, 0, 0, 1, 0, 0, 0, 1])
+    out.turn.set([1, 0, 0, 0, 1, 0, 0, 0, 1])
     out.side = 0
     out.joint = 0
     out.walled = false
