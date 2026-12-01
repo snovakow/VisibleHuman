@@ -399,7 +399,7 @@ The page can't hold any of this, so [`npm run volume`](../README.md#the-volume-f
 
 The times are on a 2014 Intel Mac. Finer levels can be built and aren't committed: 2 mm for the male and the female, each about eight times the blocks, and 1 mm and 0.6 mm for the head.
 
-The male also has a rig, the skeleton he's posed by. Its joints were placed by hand on his CT's bone, and [`npm run rig`](../README.md#the-rig) finds where his limbs part from his trunk on his 2 mm level, whose blocks show the gel caught between his arms and his chest, which the 4 mm level only hints at. It writes a 2.6 MB file, committed with the volume files, in three to five and a half minutes.
+The male and the female each have a rig, the skeleton the body is posed by. Its joints were placed by hand on the body's CT bone, and [`npm run rig`](../README.md#the-rig) finds where the limbs part from the trunk on the body's 2 mm level, whose blocks show the gel caught between a limb and the body where there is any, which the 4 mm level only hints at. It writes a file committed with the volume files: the male's, 2.6 MB, in three to five and a half minutes, and the female's, 2.3 MB, in two and a half to six.
 
 What the build does with the quirks above:
 
