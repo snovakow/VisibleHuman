@@ -29,9 +29,29 @@ const rigFileName = (body: string) => `${body}.rig.bin`
 // The chains' preview slices: whole, at heights in millimetres along the slices, through the arms against the chest,
 // the forearms and hands against the belly and the pelvis, and the thighs against each other; and up close, cropped
 // across the body in millimetres, where a limb lies against the trunk or the other leg, to judge each wall against the
-// gel beside it. The crops are the male's; a body's own previews show where its limbs lie
+// gel beside it. The crops are each body's own, since its limbs lie where it held them; the heights serve both
 const chainHeights = [360, 420, 480, 540, 600, 660, 720, 780, 820, 860, 900, 960, 1040, 1120, 1200, 1300]
 const wallCrops: Record<string, ChainSlice[]> = {
+  // Her upper arms lie against her chest from the armpits down, and her thighs against each other below the groin; her
+  // hands lie clear of her thighs
+  female: [
+    { mm: 280, crop: { columns: [80, 250], rows: [40, 260] } },
+    { mm: 320, crop: { columns: [80, 250], rows: [40, 260] } },
+    { mm: 280, crop: { columns: [445, 615], rows: [40, 260] } },
+    { mm: 320, crop: { columns: [445, 615], rows: [40, 260] } },
+    { mm: 360, crop: { columns: [80, 250], rows: [40, 260] } },
+    { mm: 400, crop: { columns: [80, 250], rows: [40, 260] } },
+    { mm: 360, crop: { columns: [445, 615], rows: [40, 260] } },
+    { mm: 400, crop: { columns: [445, 615], rows: [40, 260] } },
+    { mm: 440, crop: { columns: [80, 250], rows: [40, 260] } },
+    { mm: 440, crop: { columns: [445, 615], rows: [40, 260] } },
+    { mm: 900, crop: { columns: [263, 433], rows: [60, 280] } },
+    { mm: 930, crop: { columns: [263, 433], rows: [60, 280] } },
+    { mm: 950, crop: { columns: [263, 433], rows: [60, 280] } },
+    { mm: 980, crop: { columns: [263, 433], rows: [60, 280] } },
+    { mm: 1010, crop: { columns: [263, 433], rows: [60, 280] } },
+    { mm: 1040, crop: { columns: [263, 433], rows: [60, 280] } },
+  ],
   male: [
     { mm: 400, crop: { columns: [90, 260], rows: [60, 280] } },
     { mm: 440, crop: { columns: [90, 260], rows: [60, 280] } },
