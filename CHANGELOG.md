@@ -2,6 +2,10 @@
 
 Version Release Notes
 
+## 0.11.0 - 2026-12-01
+
+- Motion folder for the female, posing and animating her in all four styles
+
 ## 0.10.0 - 2026-12-01
 
 - Posed male's flesh in the volume and raytrace styles bending smoothly with the bones at each joint, as in the surface style
