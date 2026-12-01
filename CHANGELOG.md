@@ -2,6 +2,11 @@
 
 Version Release Notes
 
+## 0.10.0 - 2026-12-01
+
+- Posed male's flesh in the volume and raytrace styles bending smoothly with the bones at each joint, as in the surface style
+- Bend in the Motion folder, trading the bending flesh in the volume and raytrace styles for faster frames, each part moving rigidly with its bone
+
 ## 0.9.0 - 2026-11-27
 
 - Motion folder in the volume and raytrace styles, each part of the male moving rigidly with its bone
