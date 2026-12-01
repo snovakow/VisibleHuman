@@ -137,6 +137,29 @@ export function layersLeft(layers: number, laid: number): number {
   return Math.min(Math.max(layers - laid, 0), 1)
 }
 
+// The traced skin's standing and its steps, which the TSL tracer and the blended trace's walk on the CPU
+// (traceSkin in blendedRays.ts) share.
+// A crossing of the skin counts by how solidly the skin stands there: how far the coverage gets from the body decision
+// on each side of the crossing, the nearer side deciding. A ray that grazes the skin crosses in and straight out again
+// without the field ever rising far, as does one through a wisp of tissue or across a thin gap, and a surface drawn
+// there at full strength shows as a speck that comes and goes with the pixel and the view: dotted outlines, sparkle
+// wherever the Rim lights a sliver, and stair-stepped edges. So a crossing counts in full only where the field stands
+// this far from zero on both sides, and for less as it stands less, down to nothing where the ray only touches the
+// surface, which smooths every silhouette over about half a voxel. The coverage stands half its scale from the surface
+// at most
+export const skinStanding = 0.25
+// How far ahead of a crossing the ray looks for the skin's field to stand, in voxels, at so many reads to a voxel,
+// stopping once it stands in full
+export const skinLook = 4
+export const looksPerVoxel = 4
+// Through empty space the ray takes the step Quality sets, and this share of it wherever a surface it traces could lie
+// within a step: the skin where the coverage is neither none nor whole, and the bone wherever there's any density at
+// all, since bone a voxel thick is stepped over at a whole step as often as it's found
+export const bodyStride = 0.5
+// A texture's value below which there's nothing there, half a level of its scale, and above which the coverage is whole
+export const leastTexel = 0.5 / 255
+export const wholeTexel = 1 - leastTexel
+
 // How many times the tracer halves the span between the last sample outside a surface and the first inside it, which
 // finds the crossing within the step over 2⁶
 export const bisectionSteps = 5

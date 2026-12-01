@@ -5,7 +5,7 @@ import { noChain, wallSlope, type RigFile } from '../rig/rigFile.ts'
 import { mostJoints } from '../rig/sampling.ts'
 import type { Triple } from '../volume/format.ts'
 import { jointCount, type Box, type JointFrames } from './posedRays.ts'
-import { sceneToCell, slab } from './rays.ts'
+import { bisectionSteps, bodyStride, leastTexel, looksPerVoxel, sceneToCell, skinLook, skinStanding, slab, wholeTexel } from './rays.ts'
 
 // The blended read on the CPU: how the per-pixel styles read a posed body whose flesh bends with the bones about it,
 // point by point along each pixel's ray. A point of the scan moves with the joints of the eight rig cells about it,
@@ -453,8 +453,8 @@ function invert3(m: Float64Array, into: Float64Array) {
 // joints' turns summed by their shares, and the point read, the one gathered or, where the blend moves nothing, the
 // posed point; the side; the greatest joint; whether the nearest cell
 // records a wall the side is party to and whether its two sides have parted there; whether the point is the side's to
-// read, which it is unless the side's flesh has ended at a parted wall; and the side's measure and its slope, for the
-// reads about a hit
+// read, which it is unless the side's flesh has ended at a parted wall; the side's measure and its slope, for the
+// reads about a hit; and whether every joint the point follows is still, so that the blend moves nothing there
 export interface Answer {
   valid: boolean
   gathered: Vector3
@@ -469,6 +469,7 @@ export interface Answer {
   owned: boolean
   measure: number
   measureSlope: Vector3
+  still: boolean
 }
 
 export function createAnswer(): Answer {
@@ -486,6 +487,7 @@ export function createAnswer(): Answer {
     owned: false,
     measure: 0,
     measureSlope: new Vector3(),
+    still: false,
   }
 }
 
@@ -503,6 +505,7 @@ export function copyAnswer(from: Answer, to: Answer) {
   to.owned = from.owned
   to.measure = from.measure
   to.measureSlope.copy(from.measureSlope)
+  to.still = from.still
 }
 
 const gathered = createGathered()
@@ -612,6 +615,7 @@ function settleAnswer(posed: Vector3, side: number, out: Answer) {
   out.walled = gathered.walled
   out.parted = gathered.parted
   out.owned = !gathered.parted || gathered.measure >= wallMiddle
+  out.still = gathered.still
 }
 
 // The lattice of the inverse for a pose: over the posed bounds, its cells' size along x, y and z, and in each cell two
@@ -878,6 +882,7 @@ export function readStep(
     out.owned = true
     out.measure = 255
     out.measureSlope.set(0, 0, 0)
+    out.still = true
     return true
   }
   let best = -1
@@ -976,6 +981,199 @@ export function blendedStretch(rigid: JointFrames, frames: BlendFrames, pose: Bl
     to = Math.max(to, exit)
   }
   return { from, to }
+}
+
+// A step's read as the trace keeps it for the reads about a crossing: where in the scan it read, the blend's slope's
+// inverse there, the step's own point, its side's wall, and whether the blend moves nothing there
+interface SkinFrame {
+  found: boolean
+  read: Vector3
+  inverse: Float64Array
+  posed: Vector3
+  parted: boolean
+  measure: number
+  measureSlope: Vector3
+  still: boolean
+}
+
+const createSkinFrame = (): SkinFrame => ({
+  found: false,
+  read: new Vector3(),
+  inverse: new Float64Array(9),
+  posed: new Vector3(),
+  parted: false,
+  measure: 0,
+  measureSlope: new Vector3(),
+  still: false,
+})
+
+// A surface the trace lays: how far along the ray, whether the ray enters the skin there, and how solidly the skin
+// stands, from 0 to 1, which is the share of a layer it's laid as
+export interface SkinHit {
+  distance: number
+  entering: boolean
+  standing: number
+}
+
+const stepFrame = createSkinFrame()
+const frameBefore = createSkinFrame()
+const stepAnswer = createAnswer()
+const stepPoint = new Vector3()
+const fromFrame = new Vector3()
+const nearRest = new Vector3()
+
+// The skin's field at a point of the scan as a frame's side holds it, at or above zero inside: the coverage over the
+// body decision, or, where the side's wall has parted, the lesser of the coverage and the wall read as one, by the
+// frame's measure carried to the point
+function skinField(frame: SkinFrame, rest: Vector3, voxel: number, coverageAt: (rest: Vector3) => number) {
+  const coverage = coverageAt(rest)
+  if (!frame.parted) return coverage - bodyShare
+  const slope = frame.measureSlope
+  const measure = frame.measure + slope.x * (rest.x - frame.read.x) + slope.y * (rest.y - frame.read.y) + slope.z * (rest.z - frame.read.z)
+  return Math.min(coverage, wallCoverage(measure, voxel)) - bodyShare
+}
+
+const eased = (value: number) => {
+  const share = Math.min(Math.max(value / skinStanding, 0), 1)
+  return share * share * (3 - 2 * share)
+}
+
+// The raytrace's walk of the skin along a posed ray, as its shader makes it through the blended read
+// (src/render/styles/raytrace/trace.ts), for the skin alone and before the Layers are shared out. It steps from where
+// the ray enters the posed bounds to where it leaves them, at the step given and at bodyStride of it wherever the
+// skin could lie within one, and reads each step's point on the stretch the read may find flesh on. A step's read is
+// kept as its frame, and the ray about it is taken into the scan in a straight line by the frame's slope: so a
+// crossing is halved in the frame of whichever end of the step is inside the skin, and counts by how far the skin's
+// field has stood on the side the ray comes from and comes to stand within the look ahead.
+//
+// A step at which the read finds nothing reads as outside the skin. Where the ray was inside, that makes a way out,
+// and it's held, not laid: about a fold the read loses the flesh for a step here and there inside the body, and a
+// way out laid there, with the way in a step on, is two layers of skin inside the flesh, each in full, since the
+// field of the frame before, carried ahead by a slope that's wild at a fold, nearly always leaves the body within
+// the look, and the step of nothing reads as air stood in full. The held way out is laid once a step finds air, and
+// at the ray's end; where the next step to find anything finds flesh, both count by how far that step's own field
+// stands outside behind the way in, as far back as the way out: in full across a gap in the flesh, and not at all
+// where the flesh goes on unbroken. Measured on the male in arms out, close by his shoulders, against a search of
+// every side from every joint and every seed about, with the skin as glass lays it: 1.9 to 2.2 % of the layers laid
+// lay where the search has no surface, and 1.2 to 1.5 % with the way out held
+export function traceSkin(
+  cells: BlendCells,
+  pose: BlendPose,
+  lattice: Lattice,
+  ray: BlendedRay,
+  origin: Vector3,
+  direction: Vector3,
+  bounds: { enter: number; exit: number },
+  stretch: { from: number; to: number },
+  stepLength: number,
+  voxel: number,
+  coverageAt: (rest: Vector3) => number,
+  hits: SkinHit[],
+) {
+  hits.length = 0
+  // The skin's field at a distance along the ray, as a frame takes the ray into the scan
+  const fieldAlong = (frame: SkinFrame, distance: number) => {
+    fromFrame.copy(origin).addScaledVector(direction, distance)
+    if (frame.still) return skinField(frame, fromFrame, voxel, coverageAt)
+    fromFrame.sub(frame.posed)
+    const m = frame.inverse
+    nearRest.set(
+      frame.read.x + m[0] * fromFrame.x + m[1] * fromFrame.y + m[2] * fromFrame.z,
+      frame.read.y + m[3] * fromFrame.x + m[4] * fromFrame.y + m[5] * fromFrame.z,
+      frame.read.z + m[6] * fromFrame.x + m[7] * fromFrame.y + m[8] * fromFrame.z,
+    )
+    return skinField(frame, nearRest, voxel, coverageAt)
+  }
+  // Where a frame's field crosses zero within a step, by halving, judged against the side the step began on, as the
+  // shader's halving is: where the field doesn't cross there, it closes on the end the field disagrees at
+  const crossingOf = (frame: SkinFrame, before: number, after: number, insideBefore: boolean) => {
+    let low = before
+    let high = after
+    for (let n = 0; n < bisectionSteps; n++) {
+      const mid = (low + high) / 2
+      if (fieldAlong(frame, mid) >= 0 === insideBefore) low = mid
+      else high = mid
+    }
+    return (low + high) / 2
+  }
+  // How far a frame's field comes to stand on one side of a crossing within the look, ahead of it or behind and then
+  // no further back than a floor
+  const standsBy = (frame: SkinFrame, crossing: number, side: number, way: number, floor: number) => {
+    let far = 0
+    for (let look = 1; look <= skinLook * looksPerVoxel && far < skinStanding; look++) {
+      const distance = crossing + (way * voxel * look) / looksPerVoxel
+      if (distance < floor) break
+      far = Math.max(far, fieldAlong(frame, distance) * side)
+    }
+    return far
+  }
+  const end = Math.min(bounds.exit, stretch.to)
+  let distance = bounds.enter
+  let first = true
+  let value = -bodyShare
+  let inside = false
+  let stood = skinStanding
+  let held: SkinHit | null = null
+  frameBefore.found = false
+  while (distance <= end && (first || distance < end)) {
+    const nearSkin = value + bodyShare > leastTexel && value + bodyShare < wholeTexel
+    const stride = first ? 0 : nearSkin ? stepLength * bodyStride : stepLength
+    const next = Math.min(distance + stride, bounds.exit)
+    stepPoint.copy(origin).addScaledVector(direction, next)
+    const found = next >= stretch.from && readStep(cells, pose, lattice, ray, stepPoint, coverageAt, stepAnswer)
+    stepFrame.found = found
+    if (found) {
+      stepFrame.read.copy(stepAnswer.read)
+      stepFrame.inverse.set(stepAnswer.inverse)
+      stepFrame.posed.copy(stepPoint)
+      stepFrame.parted = stepAnswer.parted
+      stepFrame.measure = stepAnswer.measure
+      stepFrame.measureSlope.copy(stepAnswer.measureSlope)
+      stepFrame.still = stepAnswer.still
+    }
+    value = found ? skinField(stepFrame, stepFrame.read, voxel, coverageAt) : -bodyShare
+    const nextInside = value >= 0
+    // Air found: the way out held was one
+    if (held && found && !nextInside) {
+      hits.push(held)
+      held = null
+    }
+    const crossed = !first && nextInside !== inside
+    if (first) {
+      // A ray that starts inside the body meets it at once, on the near plane
+      if (nextInside) hits.push({ distance: next, entering: true, standing: 1 })
+    } else if (crossed) {
+      const frame = inside ? frameBefore : stepFrame
+      const crossing = crossingOf(frame, distance, next, inside)
+      if (held) {
+        // Flesh found again: the way out held and this way in count by the air this step's field holds between them
+        const behind = standsBy(frame, crossing, -1, -1, held.distance)
+        held.standing *= eased(behind)
+        hits.push(held)
+        held = null
+        stood = behind
+      }
+      const ahead = standsBy(frame, crossing, inside ? -1 : 1, 1, -Infinity)
+      const hit = { distance: crossing, entering: !inside, standing: eased(Math.min(stood, ahead)) }
+      if (inside && !found) held = hit
+      else hits.push(hit)
+    }
+    stood = crossed ? Math.abs(value) : Math.max(stood, Math.abs(value))
+    distance = next
+    inside = nextInside
+    const swap = frameBefore.read
+    frameBefore.found = stepFrame.found
+    frameBefore.read = stepFrame.read
+    stepFrame.read = swap
+    frameBefore.inverse.set(stepFrame.inverse)
+    frameBefore.posed.copy(stepPoint)
+    frameBefore.parted = stepFrame.parted
+    frameBefore.measure = stepFrame.measure
+    frameBefore.measureSlope.copy(stepFrame.measureSlope)
+    frameBefore.still = stepFrame.still
+    first = false
+  }
+  if (held) hits.push(held)
 }
 
 // The lattice as the shader fetches it: a texture of latticeSize[0] × latticeSize[1] × twice latticeSize[2] texels,

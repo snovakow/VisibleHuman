@@ -24,12 +24,14 @@ import {
   packLattice,
   readStep,
   solve,
+  traceSkin,
   wallCoverage,
   wallRise,
   warmGathers,
   type BlendPose,
   type Gathered,
   type Lattice,
+  type SkinHit,
 } from '../src/render/blendedRays.ts'
 import { createJointFrames, settleFrames, type JointFrames } from '../src/render/posedRays.ts'
 import { cameraRay, sceneToTexture, slab } from '../src/render/rays.ts'
@@ -561,6 +563,57 @@ void test('where a raised arm folds the shoulder over itself, few of the rays cl
   assert.ok(share <= 0.025, `${(100 * share).toFixed(2)} % of the rays lose the flesh`)
   assert.ok(warmMost <= 16, `a warm start made ${warmMost} fetches`)
   assert.ok(fetches / steps < 14, `${(fetches / steps).toFixed(2)} fetches a step`)
+})
+
+void test('where the read loses the flesh for a step inside the body, the trace lays no skin there', (t) => {
+  const pose = posingOf(armsOut())
+  // The close view of the chest and shoulders again, where the raised arms fold the flesh
+  const camera = new PerspectiveCamera(50, 1280 / 713, 1, 20000)
+  const [round, up] = [(20 * Math.PI) / 180, (10 * Math.PI) / 180]
+  camera.position.set(900 * Math.cos(up) * Math.sin(round), 550 + 900 * Math.sin(up), 900 * Math.cos(up) * Math.cos(round))
+  camera.lookAt(0, 550, 0)
+  camera.updateMatrixWorld()
+  const hits: SkinHit[] = []
+  const at = new Vector3()
+  // The layers of skin laid, by how solidly each stands; those laid with flesh on both sides, 3 mm before and after
+  // along the ray, by the wider search; and the ways out the search agrees with, air beyond them, which holding a way
+  // out must not cost
+  let laid = 0
+  let inFlesh = 0
+  let waysOut = 0
+  let waysOutLaid = 0
+  let rays = 0
+  for (let py = 0; py < 713; py += 16) {
+    for (let px = 0; px < 925; px += 16) {
+      const ray = cameraRay([((px + 0.5) / 1280) * 2 - 1, 1 - ((py + 0.5) / 713) * 2], camera.projectionMatrixInverse, camera.matrixWorld)
+      const { tEnter, tExit } = slab(ray.origin, ray.direction, pose.frames.bounds.min, pose.frames.bounds.max)
+      if (tExit < tEnter) continue
+      const enter = Math.max(tEnter, 0)
+      const stretch = blendedStretch(pose.rigid, pose.frames, pose.blend, ray.origin, ray.direction, enter, tExit)
+      traceSkin(cells, pose.blend, pose.lattice, createBlendedRay(), ray.origin, ray.direction, { enter, exit: tExit }, stretch, stepMm, stepMm, coverageAt, hits)
+      if (hits.length > 0) rays++
+      for (const hit of hits) {
+        // A crossing that barely stands is all but unseen, as the trace means it to be
+        if (hit.standing < 0.05) continue
+        const before = fleshBySearch(pose, at.copy(ray.origin).addScaledVector(ray.direction, hit.distance - 3))
+        const after = fleshBySearch(pose, at.copy(ray.origin).addScaledVector(ray.direction, hit.distance + 3))
+        laid += hit.standing
+        if (before && after) inFlesh += hit.standing
+        if (!hit.entering && before && !after) {
+          waysOut++
+          waysOutLaid += hit.standing
+        }
+      }
+    }
+  }
+  t.diagnostic(
+    `${rays} rays lay skin, ${laid.toFixed(1)} layers in all; ${inFlesh.toFixed(1)} of them inside the flesh (${((100 * inFlesh) / laid).toFixed(2)} %); ${waysOut} ways out into air laid as ${waysOutLaid.toFixed(1)} layers`,
+  )
+  assert.ok(rays > 800, `only ${rays} rays lay skin`)
+  // With a way out into a step of nothing laid at once, and the way in after it, 2.0 % of the layers lay in the flesh
+  assert.ok(inFlesh / laid <= 0.015, `${((100 * inFlesh) / laid).toFixed(2)} % of the layers lie inside the flesh`)
+  // And the ways out into air stand as they did, all but in full
+  assert.ok(waysOutLaid / waysOut >= 0.9, `the ways out into air are laid at ${(waysOutLaid / waysOut).toFixed(2)} of a layer`)
 })
 
 void test("the lattice's texels name each seed's cell, and nothing where it has none", () => {
