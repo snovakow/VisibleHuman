@@ -9,7 +9,7 @@ import { featureTransform } from '../../src/rig/grid.ts'
 import { ballsOf, segmentsOf } from '../../src/rig/parts.ts'
 import { noChain, wallMiddle, wallSlope, type RigFile } from '../../src/rig/rigFile.ts'
 import type { Rig } from '../../src/rig/rig.ts'
-import { nearestChains, refineChains, wallField, type Chains } from '../../src/rig/walls.ts'
+import { nearestChains, refineChains, rejoinPieces, wallField, type Chains } from '../../src/rig/walls.ts'
 import { homeJoints, otherSides, skinWeights, spreadIntoAir } from '../../src/rig/weights.ts'
 
 const chainCount = 5
@@ -75,7 +75,10 @@ export function buildRig(rig: Rig, fine: Volume, grid: Volume, log: (line: strin
   for (let n = 0; n < chain.length; n++) if (!isBody(n)) chain[n] = noChain
   const { nearest } = featureTransform((n) => chain[n] !== noChain, grid.size, grid.spacing)
   for (let n = 0; n < chain.length; n++) if (isBody(n) && chain[n] === noChain && nearest[n] >= 0) chain[n] = chain[nearest[n]]
-  lap('The default grid takes its chains')
+  // A cell whose finer voxels mostly follow a chain it touches only across another, at the skin's edge, would be left
+  // behind by its limb: it joins the chain about it, as a cut-off piece of the finer grid does
+  const rejoinedCells = rejoinPieces(grid.size, chain)
+  lap(`The default grid takes its chains, ${rejoinedCells.toLocaleString('en')} cells cut off from their chain joining another`)
 
   const field = wallField(fine, fineChains, grid, chain)
   const wall = new Uint8Array(chain.length).fill(wallMiddle)

@@ -5,7 +5,7 @@ import { gunzipSync } from 'node:zlib'
 import { readRig } from '../src/rig/rig.ts'
 import { cellCountOf, readRigFile, writeRigFile, type RigCells, type RigFile } from '../src/rig/rigFile.ts'
 import { defaultLevel, readBodies } from '../src/volume/bodies.ts'
-import { readVolume, type Triple } from '../src/volume/format.ts'
+import { isBodyVoxel, readVolume, type Triple } from '../src/volume/format.ts'
 
 // The rig file (src/rig/rigFile.ts): written and read back, and refused where its parts disagree
 
@@ -75,5 +75,37 @@ for (const body of ['male', 'female']) {
     assert.deepEqual(file.spacing.map(Math.fround), level.spacing.map(Math.fround))
     assert.deepEqual(file.origin.map(Math.fround), level.origin.map(Math.fround))
     for (const plane of Object.values(file.cells)) assert.equal(plane.length, cellCountOf(file.size))
+  })
+
+  void test(`each of the ${body}'s chains is one piece of face-connected cells of the body, so none is left behind by its limb`, () => {
+    const entry = bodies.bodies.find((candidate) => candidate.id === body)
+    assert.ok(entry?.rig)
+    const file = readRigFile(new Uint8Array(gunzipSync(readFileSync(new URL(entry.rig.file.replace(/^volume\//, ''), volumeFolder)))))
+    const level = readVolume(new Uint8Array(gunzipSync(readFileSync(new URL(defaultLevel(entry).file.replace(/^volume\//, ''), volumeFolder)))))
+    const [nx, ny, nz] = file.size
+    const { chain } = file.cells
+    const seen = new Uint8Array(chain.length)
+    const pieces = new Map<number, number>()
+    const steps = [1, -1, nx, -nx, nx * ny, -nx * ny]
+    for (let start = 0; start < chain.length; start++) {
+      if (seen[start] || !isBodyVoxel(level.coverage[start])) continue
+      pieces.set(chain[start], (pieces.get(chain[start]) ?? 0) + 1)
+      const stack = [start]
+      seen[start] = 1
+      while (stack.length > 0) {
+        const at = stack.pop() ?? 0
+        const [i, j, k] = [at % nx, Math.floor(at / nx) % ny, Math.floor(at / (nx * ny))]
+        steps.forEach((step, n) => {
+          const along = [i, i, j, j, k, k][n] + (n % 2 === 0 ? 1 : -1)
+          if (along < 0 || along >= [nx, nx, ny, ny, nz, nz][n]) return
+          const next = at + step
+          if (seen[next] || chain[next] !== chain[at] || !isBodyVoxel(level.coverage[next])) return
+          seen[next] = 1
+          stack.push(next)
+        })
+      }
+    }
+    for (const [chainOf, count] of pieces) assert.equal(count, 1, `chain ${chainOf} is ${count} pieces`)
+    assert.equal(pieces.size, 5)
   })
 }

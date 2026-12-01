@@ -223,8 +223,9 @@ const rejoinRounds = 4
 // chain on a tie. A piece joins only a largest piece, never another cut-off one, so no two pieces trade chains, and
 // every piece is judged on the labels as the round began, so the order the pieces are found in changes nothing. A piece
 // that touches no other chain, as a speck of the body alone in the air, is left as it is. Returns how many voxels
-// joined another chain
-function rejoinPieces(size: Triple, chain: Uint8Array): number {
+// joined another chain. The rig's build runs it again on the default grid, whose chains are carried from the finer
+// grid's by each cell's most common one, which can leave a cell at the skin's edge apart from the rest of its chain
+export function rejoinPieces(size: Triple, chain: Uint8Array): number {
   const count = chain.length
   const piece = new Int32Array(count)
   const stack = new Int32Array(count)
