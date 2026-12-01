@@ -2,6 +2,10 @@
 
 Version Release Notes
 
+## 0.11.1 - 2026-12-01
+
+- Backend improvements
+
 ## 0.11.0 - 2026-12-01
 
 - Motion folder for the female, posing and animating her in all four styles
