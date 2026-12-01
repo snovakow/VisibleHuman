@@ -3,7 +3,7 @@ import { sourceOfScene, type Placement } from './pose.ts'
 import type { RigFile } from './rigFile.ts'
 import { skinningAtSource, type Skinning } from './sampling.ts'
 
-// The warp from a posed point back to the scan, on the CPU: the reference for the ray styles' shaders once they draw a
+// The warp from a posed point back to the scan, on the CPU: the reference for the ray styles' shaders as they draw a
 // posed body, since a ray marches through it and must read the scan's textures where each of its points came from. A
 // point of the scan moves with the joints of the cells about it, each joint's skinning matrix blended by their shares,
 // as the surface's skin is skinned. So a posed point came from about where one of the joints' matrices brings it back;

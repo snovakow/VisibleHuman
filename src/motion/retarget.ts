@@ -154,7 +154,7 @@ export interface NameTable {
 }
 
 // Mixamo's rig, read from its FBX files, whose bones are named `mixamorig:Hips` and so on; three's loader drops the
-// colon. BVH files from motion capture commonly name theirs the same, without the prefix
+// colon. The names are matched with the prefix dropped, so a BVH file whose bones go by the same names maps too
 const mixamo: NameTable = {
   source: 'Mixamo',
   joints: {

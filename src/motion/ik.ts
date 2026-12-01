@@ -14,7 +14,7 @@ import type { RigSkeleton } from '../rig/skeleton.ts'
 //
 // What a drag leaves is kept as an offset over whatever the motion holds: each turned joint's turn from the motion's
 // rotation, in its own frame, laid over the clip each time the clip sets the bones, so that a hand dragged up over the
-// walk stays up as he walks. Clearing the offsets gives the motion back exactly
+// walk stays up as the body walks. Clearing the offsets gives the motion back exactly
 
 // The joints a handle stands at, the wrists and the ankles, which are also the ends its chain turns to the target
 export const handleNames = ['leftHand', 'rightHand', 'leftFoot', 'rightFoot'] as const

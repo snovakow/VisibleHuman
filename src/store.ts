@@ -103,7 +103,7 @@ interface State {
   // Whether the posed body's joints are drawn over it
   showJoints: boolean
   setShowJoints: (visible: boolean) => void
-  // Whether the handles at the posed body's wrists and ankles are drawn, to pose him by dragging them
+  // Whether the handles at the posed body's wrists and ankles are drawn, to pose the body by dragging them
   showHandles: boolean
   setShowHandles: (visible: boolean) => void
   // Whether the volume and the raytrace bend the posed body's flesh with the bones about it, rather than moving each

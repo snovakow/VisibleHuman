@@ -406,7 +406,7 @@ export function Panel({ renderer }: { renderer: string }) {
           ...buttonRow([{ label: 'Step', onClick: () => useStore.getState().step() }]),
           render: (get) => moving(get) && get('Motion.play') === false,
         },
-        // Whether the volume and the raytrace bend his flesh with the bones about it, or move each point with the one
+        // Whether the volume and the raytrace bend the flesh with the bones about it, or move each point with the one
         // joint it follows most, which is many times faster; shown in those two styles alone, where it changes the picture
         bend: {
           label: 'Bend',
@@ -428,8 +428,9 @@ export function Panel({ renderer }: { renderer: string }) {
             useStore.getState().setShowJoints(picked)
           },
         },
-        // The handles at the wrists and ankles, which pose him by dragging; the pose he stands in, to the clipboard as a
-        // pose file is written; and Reset, while a drag has left something to undo, which gives the motion back
+        // The handles at the wrists and ankles, which pose the body by dragging; the pose it stands in, to the
+        // clipboard as a pose file is written; and Reset, while a drag has left something to undo, which gives the
+        // motion back
         handles: {
           label: 'Handles',
           value: useStore.getState().showHandles,

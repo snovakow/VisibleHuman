@@ -19,10 +19,10 @@ interface HandlesProps {
 // Drags the handles the stage draws at the posed body's wrists and ankles. The stage draws them in its own overlay,
 // which React's ray casting never sees, so the pointer is read here: a press finds the handle under it from where each
 // stands on the canvas, and a drag moves that handle's target across the plane through it that faces the camera, so
-// the handle stays under the pointer while the limb can reach it. The orbit controls listen on the canvas's parent, so
-// listening on the canvas itself hears a press first, and the controls are held before they see it: they start no
-// orbit and send no start event, which is what stops the sway, so the sway is stopped here. Letting go hands the
-// store what the drag left, and gives the controls back
+// the handle stays under the pointer while the limb can reach it. The orbit controls listen on an element around the
+// canvas, so listening on the canvas itself hears a press first, and the controls are held before they see it: they
+// start no orbit and send no start event, which is what stops the sway, so the sway is stopped here. Letting go hands
+// the store what the drag left, and gives the controls back
 export function Handles({ stage, controlsRef }: HandlesProps) {
   const gl = useThree((s) => s.gl)
   const camera = useThree((s) => s.camera)
