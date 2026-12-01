@@ -547,16 +547,32 @@ export function raytrace(sampler: BodySampler, cue: DepthCue, posed?: PosedRead,
     }
 
     if (blended && blendedRay) {
-      // Blended, the read of each step's point, which is the read's own claim, read where it stands, and of the step
-      // before it, a copy: where in the scan it read, the blend's slope's inverse and the joints' turns there, the
-      // posed point, its side and that side's wall there. The surface a crossing or a hit is on is one of the two,
-      // picked where it's read rather than copied, since every value a pixel's shader keeps at once costs it on a GPU
-      // with few registers. A step the read finds nothing at is nothing: where the blend folds the flesh, as about a
-      // shoulder with the arm raised, the read goes on through the fold itself, and a frame carried on past where its
-      // flesh was lost drew specks in the air beside the skin
+      // Blended, the read of each step's point and of the step before it: where in the scan it read, the blend's
+      // slope's inverse and the joints' turns there, the posed point, its side and that side's wall there. The step's
+      // own is the read's claim, and the step before's a copy of it. The surface a crossing or a hit is on is one of
+      // the two, picked where it's read rather than copied, since every value a pixel's shader keeps at once costs it
+      // on a GPU with few registers. A step the read finds nothing at is nothing: where the blend folds the flesh, as
+      // about a shoulder with the arm raised, the read goes on through the fold itself, and a frame carried on past
+      // where its flesh was lost drew specks in the air beside the skin
       type Frame = Pick<BlendClaim, 'found' | 'read' | 'rows' | 'turn' | 'posed' | 'side' | 'parted' | 'measure' | 'slope' | 'still'>
       const t = tEnter.toVar()
-      const nextFrame: Frame = blendedRay.claim
+      // Of the claim, the trace reads the flags, the side and the measure where they stand, and the vectors from
+      // variables of its own, filled as each step ends. The claim's variables are written inside the read's loops, and
+      // a trace that read the vectors from them too, inside its own loops, was a shader the 2014 Intel GPU this was
+      // measured on drew half again as slowly under WebGL 2 (a frame of the body in arms out in about 1,300 ms
+      // against about 850) and whose pipeline its Metal compiler wouldn't build under WebGPU at all, giving no reason.
+      // Metal takes it with the rows and the turns held apart, or with all five as here, and with three of the
+      // vectors, whichever were tried, or the flags alone it doesn't; the frames are the same in every pixel whichever
+      // is held
+      const { claim } = blendedRay
+      const held = {
+        read: vec3(0).toVar(),
+        rows: [vec3(0).toVar(), vec3(0).toVar(), vec3(0).toVar()] as const,
+        turn: [vec3(0).toVar(), vec3(0).toVar(), vec3(0).toVar()] as const,
+        posed: vec3(0).toVar(),
+        slope: vec3(0).toVar(),
+      }
+      const nextFrame: Frame = { found: claim.found, side: claim.side, parted: claim.parted, measure: claim.measure, still: claim.still, ...held }
       const lastFrame = {
         found: bool(false).toVar(),
         read: vec3(0).toVar(),
@@ -659,8 +675,17 @@ export function raytrace(sampler: BodySampler, cue: DepthCue, posed?: PosedRead,
         // A step before the stretch reads nothing, and the claim, not yet made, holds nothing
         If(reading, () => {
           blendedRay.step(nextPoint)
+          held.read.assign(claim.read)
+          held.posed.assign(claim.posed)
+          held.slope.assign(claim.slope)
+          held.rows[0].assign(claim.rows[0])
+          held.rows[1].assign(claim.rows[1])
+          held.rows[2].assign(claim.rows[2])
+          held.turn[0].assign(claim.turn[0])
+          held.turn[1].assign(claim.turn[1])
+          held.turn[2].assign(claim.turn[2])
         })
-        const fields = blendedRay.claim.fields
+        const fields = claim.fields
         const skinHere = float(0).sub(skinIso).toVar()
         const boneHere = boneThreshold.negate().toVar()
         const cutHere = float(1).toVar()
