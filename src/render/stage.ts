@@ -1,13 +1,15 @@
-import type { AnimationClip, Vector3 } from 'three'
+import { Matrix4, Quaternion, type AnimationClip, type Vector3 } from 'three'
 import type { Camera, Scene, WebGPURenderer } from 'three/webgpu'
 import { anglesOfPose, type AnglePose } from '../motion/angles.ts'
 import { createAnimator, type Animator, type Layer } from '../motion/animator.ts'
 import { createLimbs, type HandleName, type Limbs, type Offsets } from '../motion/ik.ts'
-import { byJoint } from '../rig/rig.ts'
+import { isScanPose, jointPlaneCount, jointPlanes, poseMatrices, type Rotations } from '../rig/cutPose.ts'
+import { byJoint, jointNames } from '../rig/rig.ts'
 import { isWebGPU } from './backend.ts'
 import type { Body, BodySource } from './body/body.ts'
 import { createBodyTextures } from './body/textures.ts'
 import { createDepthCue } from './depthCue.ts'
+import { cutPlanes, type Cuts } from './cuts.ts'
 import { createCompositor } from './frame/compositor.ts'
 import { framePlan } from './frame/plan.ts'
 import type { Look, Style } from './look.ts'
@@ -39,7 +41,16 @@ import type { StyleDrawing, StyleEvents } from './styles/style.ts'
 // While a motion is drawn, a handle at each wrist and ankle poses the body by hand: whoever reads the pointer finds the
 // handle under it from where the stage says each stands, grabs it, and drags its target through the scene, and the
 // limb follows within its limits. What a drag leaves is laid over the motion as offsets, which the stage hands back on
-// release for whoever keeps them, and which come back in the motion it's handed
+// release for whoever keeps them, and which come back in the motion it's handed.
+//
+// Each of the three cuts keeps a pose of its own while a motion is drawn: the joints' rotations as the frame drew them
+// when the cut was placed, by its value changing, or, every open cut, by Hold being turned on. A cut is tested where
+// that pose carries each point of the scan, so it's flat in the scene in that pose and the same section of the anatomy
+// in every other; a cut placed with no motion, or as the body was scanned, keeps the scan's, as it always has. The pose
+// is kept as rotations, which any body reads, so it outlasts a change of body, style or motion and back. With Hold
+// off, the cuts are tested in the pose drawn, whenever the bones turn, and stand in the scene as the body moves
+// through them. The stage writes each cut's planes for the posed body once the frame's pose is set, and before the
+// style readies the frame, so a cut moved and the pose it's placed in arrive in the same frame
 
 // The motion to draw a rigged body in: the clip it plays, a pose's or one over time, the layers mixed over it, how
 // fast its clips run and whether they do, how many single steps have been asked for since the page opened, each new
@@ -56,10 +67,15 @@ export interface Motion {
   offsets: Offsets
   // Whether the styles that read the body point by point bend its flesh with the bones about it
   bend: boolean
+  // Whether each cut is held to the anatomy from the pose it was placed in, or stands in the scene as the bones turn
+  hold: boolean
 }
 
 // The most a frame moves a motion on, in seconds, so that the first frame after a hidden tab doesn't jump it
 const longestStep = 0.1
+
+// The cuts by name, in the order cutPlanes gives their planes
+const cutNames = ['axial', 'coronal', 'sagittal'] as const satisfies readonly (keyof Cuts)[]
 
 export interface Stage {
   // The body to draw from the next frame on, or none between two bodies
@@ -118,6 +134,79 @@ export function createStage(renderer: WebGPURenderer, scene: Scene, camera: Came
   // The animator playing on the posed body's bones and the limbs the handles turn, made with its binding and let go
   // with it, and the motion it was last handed, with the steps it has taken
   let animated: { posed: Posed; animator: Animator; limbs: Limbs; motion: Motion | null; steps: number } | null = null
+
+  // Each cut's pose, the rotations it was placed in, or none, the scan's; the cuts and Hold as they were when the cuts
+  // were last placed; and what the planes are worked out in, made once, since with Hold off they're worked out on every
+  // frame the bones turn
+  const cutPoses = cutNames.map(() => ({ placed: false, rotations: byJoint(() => new Quaternion()) }))
+  let cutsPlaced: Cuts | null = null
+  let holdPlaced = true
+  let planesFor: { posed: Posed; cuts: Cuts; half: readonly number[] } | null = null
+  const drawnMatrices = jointNames.map(() => new Matrix4())
+  const heldMatrices = jointNames.map(() => new Matrix4())
+  const worldMatrices = jointNames.map(() => new Matrix4())
+  const cutPlanesNow = new Float32Array(jointPlaneCount)
+  let drawnRotations: { posed: Posed; rotations: Rotations } | null = null
+  // The rotations the posed body's bones stand in now, read in place
+  const rotationsOf = (posed: Posed) => {
+    if (drawnRotations?.posed !== posed) {
+      const { bones } = posed.skeleton
+      drawnRotations = { posed, rotations: byJoint((name) => bones[name].quaternion) }
+    }
+    return drawnRotations.rotations
+  }
+
+  // Places the cuts whose value has changed since they were last placed, and every open cut when Hold is turned on, in
+  // the pose drawn, or, with no motion drawn or in the scan's pose, in none; then writes each cut's planes for the posed
+  // body where they've changed: its value, its pose, the body, Hold, or, with Hold off, the bones turning
+  const holdCuts = (posed: Posed | null, turning: boolean) => {
+    const cuts = look?.cuts
+    if (!cuts) return
+    const drawing = posed !== null && motion !== null
+    const hold = motion?.hold ?? holdPlaced
+    const placingAll = drawing && hold && !holdPlaced
+    const drawnIsScan = drawing && isScanPose(posed.bound, rotationsOf(posed))
+    let placed = false
+    cutNames.forEach((name, n) => {
+      const kept = cutPoses[n]
+      if (cuts[name] === 0) kept.placed = false
+      else if (cutsPlaced?.[name] !== cuts[name] || placingAll) {
+        kept.placed = drawing && !drawnIsScan
+        if (kept.placed && posed) {
+          const rotations = rotationsOf(posed)
+          for (const joint of jointNames) kept.rotations[joint].copy(rotations[joint])
+        }
+        placed = true
+      } else return
+    })
+    if (cutsPlaced !== cuts) cutsPlaced = cuts
+    if (motion) holdPlaced = hold
+    if (!posed || !body) return
+
+    const half = body.bounds.half
+    const fresh = planesFor?.posed !== posed || planesFor.cuts !== cuts || planesFor.half !== half
+    if (!fresh && !placed && posed.cuts.held === hold && (hold || !turning)) return
+    planesFor = { posed, cuts, half }
+    const target = posed.cuts
+    target.held = hold
+    const planes = cutPlanes(half, cuts)
+    const asDrawn = !hold && drawing && !drawnIsScan ? poseMatrices(posed.bound, rotationsOf(posed), drawnMatrices, worldMatrices) : null
+    cutNames.forEach((name, n) => {
+      const kept = cutPoses[n]
+      const matrices =
+        cuts[name] === 0 ? null : !hold ? asDrawn : kept.placed ? poseMatrices(posed.bound, kept.rotations, heldMatrices, worldMatrices) : null
+      jointPlanes(planes[n], matrices, cutPlanesNow)
+      const offset = n * jointPlaneCount
+      const bent = matrices !== null
+      let same = target.bent[n] === bent
+      for (let at = 0; same && at < jointPlaneCount; at++) same = target.planes[offset + at] === cutPlanesNow[at]
+      if (same) return
+      target.planes.set(cutPlanesNow, offset)
+      target.bent[n] = bent
+      target.versions[n]++
+      target.version++
+    })
+  }
 
   // Hands the animator what changed in the motion since it was last handed one: a new clip fades in, or, for a newly
   // bound body, shows at once; the steps asked for since are taken
@@ -213,12 +302,14 @@ export function createStage(renderer: WebGPURenderer, scene: Scene, camera: Came
         update()
       }
       const posed = body?.posed ?? null
+      let turning = false
       if (posed && motion) {
         // The bones turn, and the joints drawn over them follow, only while the motion moves or when the body has
         // changed, so a pose held draws as it did and costs nothing
         const animator = animate(posed, motion)
         if (turned || animator.moving) {
           turned = false
+          turning = true
           animator.update(Math.min(seconds, longestStep))
           settlePosed(posed)
           overlay.update(posed, motion.joints, motion.handles)
@@ -234,6 +325,7 @@ export function createStage(renderer: WebGPURenderer, scene: Scene, camera: Came
           overlay.update(null, false, false)
         }
       }
+      holdCuts(posed && motion ? posed : null, turning)
       drawn?.drawing.beforeFrame?.(camera)
       compositor.render()
     },

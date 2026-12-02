@@ -111,6 +111,11 @@ interface State {
   // across a change of motion, style or body and back
   bendFlesh: boolean
   setBendFlesh: (bend: boolean) => void
+  // Whether each cut on a posed body is held to the anatomy from the pose it was placed in, flat in the scene in that
+  // pose, or stands in the scene as the body moves through it: the Hold switch, kept across a change of motion, style
+  // or body and back, and left as it is by a preset
+  holdCuts: boolean
+  setHoldCuts: (hold: boolean) => void
   // What dragging the handles has laid over the motion, each turned joint's turn from what the motion holds, kept
   // across a change of motion, style or body and back until it's reset
   offsets: Offsets
@@ -156,6 +161,10 @@ export const styleMoves = (style: unknown): boolean => movingStyles.some((each) 
 // bones about it, and otherwise each point moves with one joint
 const bendingStyles: readonly Style[] = ['volume', 'raytrace']
 export const styleBends = (style: unknown): boolean => bendingStyles.some((each) => each === style)
+// The styles that hold a posed body's cuts in the pose each was placed in, where Hold changes the picture; the others
+// cut where the scan holds each point
+const holdingStyles: readonly Style[] = ['surface']
+export const styleHolds = (style: unknown): boolean => holdingStyles.some((each) => each === style)
 
 // Whether what the body is drawn in changes over time, so that playing it, its speed and a step change what's drawn:
 // a clip over time as the motion, or as a layer with a weight. A pose, as scanned among them, holds still
@@ -548,6 +557,8 @@ export const useStore = create<State>()((set, get, api) => ({
   setShowHandles: (visible) => set((state) => (state.showHandles === visible ? state : { showHandles: visible })),
   bendFlesh: true,
   setBendFlesh: (bend) => set((state) => (state.bendFlesh === bend ? state : { bendFlesh: bend })),
+  holdCuts: true,
+  setHoldCuts: (hold) => set((state) => (state.holdCuts === hold ? state : { holdCuts: hold })),
   offsets: noOffsets,
   setOffsets: (offsets) => set((state) => (!hasOffsets(offsets) && !hasOffsets(state.offsets) ? state : { offsets })),
   resetOffsets: () => set((state) => (hasOffsets(state.offsets) ? { offsets: noOffsets } : state)),

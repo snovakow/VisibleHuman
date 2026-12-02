@@ -16,7 +16,7 @@ import {
 import { presetOptions, presets, type Preset } from './presets.ts'
 import { isStyle, styles } from './render/styles/styles.ts'
 import { openImportPicker } from './motion/import.ts'
-import { isDragged, isImported, levelKey, motionMoves, noMotion, scanMotion, styleBends, styleMoves, useStore, type Status } from './store.ts'
+import { isDragged, isImported, levelKey, motionMoves, noMotion, scanMotion, styleBends, styleHolds, styleMoves, useStore, type Status } from './store.ts'
 import { levelOf } from './volume/levels.ts'
 
 const statusText: Record<Status, string> = { loading: 'Loading…', ready: 'Ready', failed: '' }
@@ -40,6 +40,8 @@ const fastest = 2
 // reads nothing from a bare key inside a folder
 const pathOf = (option: keyof ViewOptions) => `${viewOptions[option].folder}.${option}`
 const stylePath = pathOf('style')
+// The three cuts' sliders
+const cutOptions = ['axial', 'coronal', 'sagittal'] as const satisfies readonly (keyof ViewOptions)[]
 
 // The styles by their labels in the panel
 const styleOptions = Object.fromEntries(styles.map((style) => [style.label, style.id]))
@@ -175,6 +177,7 @@ export function Panel({ renderer }: { renderer: string }) {
   const showJoints = useStore((s) => s.showJoints)
   const showHandles = useStore((s) => s.showHandles)
   const bendFlesh = useStore((s) => s.bendFlesh)
+  const holdCuts = useStore((s) => s.holdCuts)
   // Whether a drag has left anything over the motion, which Reset clears
   const dragged = useStore(isDragged)
   const motions = useStore((s) => s.motions)
@@ -241,6 +244,11 @@ export function Panel({ renderer }: { renderer: string }) {
     // motion is picked; and whether, besides, what it's drawn in changes over time
     const posing = (get: (path: string) => unknown) => rigged && styleMoves(get(stylePath)) && get('Motion.motion') !== noMotion
     const moving = (get: (path: string) => unknown) => posing(get) && moves
+    // Whether any of the three cuts is open, as the panel's sliders stand
+    const cutOpen = (get: (path: string) => unknown) => cutOptions.some((option) => {
+      const value = get(pathOf(option))
+      return typeof value === 'number' && value > 0
+    })
     // A slider for each layer the library offers, its weight as the store has it. Each is shown by its own rule, and
     // the folder with them: leva keeps a folder's settings from the first time it meets it, so a rule of the folder's
     // own would go on reading what the panel held then
@@ -418,6 +426,18 @@ export function Panel({ renderer }: { renderer: string }) {
             useStore.getState().setBendFlesh(picked)
           },
         },
+        // Whether each cut is held to the anatomy from the pose it was placed in, or stands in the scene as the body
+        // moves through it; shown, while a cut is open, in the styles that hold a cut so
+        hold: {
+          label: 'Hold',
+          value: useStore.getState().holdCuts,
+          transient: false,
+          render: (get) => posing(get) && styleHolds(get(stylePath)) && cutOpen(get),
+          onChange: (picked: unknown, _path: string, context: ChangeContext) => {
+            if (context.initial || !context.fromPanel || typeof picked !== 'boolean') return
+            useStore.getState().setHoldCuts(picked)
+          },
+        },
         joints: {
           label: 'Joints',
           value: useStore.getState().showJoints,
@@ -536,8 +556,8 @@ export function Panel({ renderer }: { renderer: string }) {
   // The motion as the store has it, after leva has taken each rebuilt list: a motion the library turned out not to
   // have goes back to none
   useEffect(() => {
-    set({ motion, bend: bendFlesh, joints: showJoints, handles: showHandles, play: playing, speed })
-  }, [set, motion, bendFlesh, showJoints, showHandles, playing, speed])
+    set({ motion, bend: bendFlesh, hold: holdCuts, joints: showJoints, handles: showHandles, play: playing, speed })
+  }, [set, motion, bendFlesh, holdCuts, showJoints, showHandles, playing, speed])
   // The layers' weights, set by their paths, as set knows by name only the controls the panel names
   useEffect(() => {
     if (layerEntries.length > 0) levaStore.set(Object.fromEntries(layerEntries.map((entry) => [layerPath(entry.id), layers[entry.id] ?? 0])), false)

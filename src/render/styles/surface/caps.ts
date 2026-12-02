@@ -128,8 +128,8 @@ export function createCaps(sampler: BodySampler): Caps {
 // scan holds it, a grid in its cut's plane at rest with one part for each chain the plane meets, skinned as each
 // chain's flesh, coloured and ended at the skin as the unposed caps are, at the rest position, and ended where one
 // chain's flesh meets another's across a wall by that chain's side of the walls' measure. A cap is cut by the other
-// two cuts at the rest position, as the posed meshes are: by the same clip distances where the backend has them, in a
-// clipping group of the two other planes, or else by its material's own test. Each is made again by the mesh worker
+// two cuts by the posed meshes' distances: by the same clip distances where the backend has them, in a clipping group
+// of the two other fixed planes, or else by its material's own test. Each is made again by the mesh worker
 // whenever its cut moves, the last one shown until the next arrives, so that dragging a cut never holds the page
 // up
 export interface PosedCaps {
@@ -168,7 +168,7 @@ export function createPosedCaps(sampler: BodySampler, clip: { planes: readonly [
     material.colorNode = sectionColour(sampler, restPosition, opacity, solidFrom, ended)
     let holder: Group = object
     if (clip.byDistance) {
-      clipAtRest(material)
+      clipAtRest(material, clip.test.distances)
       const others = new ClippingGroup()
       others.clippingPlanes = clip.planes.filter((_, m) => m !== n)
       object.add(others)

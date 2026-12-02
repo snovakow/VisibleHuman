@@ -1,10 +1,10 @@
 import { BufferGeometry, Float32BufferAttribute, Matrix4, SkinnedMesh, Uint16BufferAttribute, Vector4, type Material } from 'three'
-import { add, attribute, dot, float, length, normalGeometry, positionGeometry, uniform, uniformArray, varying, vec3, vec4 } from 'three/tsl'
+import { add, attribute, float, length, normalGeometry, positionGeometry, uniformArray, varying, vec3, vec4 } from 'three/tsl'
 import type { Node } from 'three/webgpu'
+import { planeStride } from '../../../rig/cutPose.ts'
 import { jointNames } from '../../../rig/rig.ts'
-import type { CutPlane } from '../../cuts.ts'
 import type { MeshSkinning } from '../../../surface/rigSkin.ts'
-import type { Posed } from '../../posed.ts'
+import type { Posed, PosedCuts } from '../../posed.ts'
 
 // The surface's meshes skinned to a posed body's bones: their vertices' skinning set as three's attributes, each mesh
 // bound to the rig's skeleton, and the materials' reads of the body's texture made where the scan holds each point,
@@ -70,26 +70,47 @@ export function wallShown(skin: SkinMatrices): Node<'bool'> {
   return attribute('wall', 'float').lessThan(float(wholeWall)).or(gap.greaterThan(float(wallOpen)))
 }
 
-// The three cuts as a posed mesh's materials test them, at the rest position, where the scan holds each point, rather
-// than where the pose has moved it, so a cut stays the same section of the anatomy as the body moves. Each fragment's
-// distances inside the three planes are measured at its vertices and carried to it, which is exact, since the rest
-// position runs linearly across a triangle; the planes are uniforms set in place, so moving a cut compiles nothing
+// The three cuts as a posed mesh's materials test them: where the pose each cut is tested in carries the vertex, so a
+// cut is flat in the scene in that pose and the same section of the anatomy in every other (cutPose.ts). A vertex's
+// distance inside a cut is its own joints' planes for that cut at its rest position, summed by its shares, the joints
+// and shares it's skinned by, its own side's at a wall. Each fragment's distances are measured at its vertices and
+// carried to it, which is exact, since the mesh as the cut's pose draws it is flat across a triangle, as the rest
+// position is; the planes are uniforms set in place, so moving a cut, or the pose it's held in, compiles nothing
 export interface CutTest {
-  // Sets the planes from the cuts, Axial, Coronal and Sagittal, as cutPlanes gives them
-  set(planes: readonly [CutPlane, CutPlane, CutPlane]): void
+  // A vertex's distances inside the three cuts, Axial, Coronal and Sagittal, carried to the pixel
+  distances: Node<'vec3'>
+  // Sets the joints' planes from a posed body's cuts, where they've changed since last set
+  set(cuts: PosedCuts): void
   // Whether a fragment lies inside every plane, or every plane but the one skipped, which a cap lies on
   kept(skip?: 0 | 1 | 2): Node<'bool'>
 }
 
 export function createCutTest(): CutTest {
-  const planes = [new Vector4(), new Vector4(), new Vector4()] as const
-  const nodes = planes.map((plane) => uniform(plane))
-  const inside = (n: number) => dot(nodes[n].xyz, positionGeometry).add(nodes[n].w)
+  // Each cut's plane for each joint, as uniforms read by the joint's index
+  const planes = [0, 1, 2].map(() => jointNames.map(() => new Vector4()))
+  const nodes = planes.map((each) => uniformArray<'vec4'>(each, 'vec4'))
+  const index = attribute('skinIndex', 'uvec4')
+  const share = attribute('skinWeight', 'vec4')
+  const rest = vec4(positionGeometry, 1)
+  const inside = (n: number) =>
+    add(
+      nodes[n].element(index.x).dot(rest).mul(share.x),
+      nodes[n].element(index.y).dot(rest).mul(share.y),
+      nodes[n].element(index.z).dot(rest).mul(share.z),
+      nodes[n].element(index.w).dot(rest).mul(share.w),
+    )
   const distances = varying(vec3(inside(0), inside(1), inside(2)), 'vCutDistance')
   const axes = [distances.x, distances.y, distances.z]
+  let setFrom: { cuts: PosedCuts; version: number } | null = null
   return {
-    set(cut) {
-      cut.forEach(({ normal, constant }, n) => planes[n].set(normal[0], normal[1], normal[2], constant))
+    distances,
+    set(cuts) {
+      if (setFrom?.cuts === cuts && setFrom.version === cuts.version) return
+      setFrom = { cuts, version: cuts.version }
+      planes.forEach((each, n) => {
+        const offset = n * jointNames.length * planeStride
+        each.forEach((plane, joint) => plane.fromArray(cuts.planes, offset + joint * planeStride))
+      })
     },
     kept(skip) {
       const tested = axes.filter((_, n) => n !== skip).map((distance) => distance.greaterThanEqual(0))

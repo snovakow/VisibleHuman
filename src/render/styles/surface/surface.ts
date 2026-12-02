@@ -15,7 +15,7 @@ import type { Posed } from '../../posed.ts'
 import { createCaps, createPosedCaps } from './caps.ts'
 import { blockGridOf, gridOf } from './grids.ts'
 import { createCutTest, createSkinMatrices, restNormal, restPosition, setSkinning, skinnedMesh, wallShown } from './posed.ts'
-import { clipAtRest } from './restClipping.ts'
+import { clipAtRest, distancePlanes } from './restClipping.ts'
 import { isBackShell, isOit } from './rules.ts'
 import { positionInside, rimAt } from './shading.ts'
 
@@ -24,8 +24,10 @@ import { positionInside, rimAt } from './shading.ts'
 // loaded grid's density at the Bone threshold; with a Depth, the closed shell that far under the skin, meshed on the
 // skin's grid. Each is coloured from the body's 3D texture just inside the surface, or by the colour of the cells
 // either side of each vertex, lit by the style's own lights, darkened with depth by the scene's fog, and cut by the
-// three planes through one clipping group, with a cap on each open cut; a posed body is cut where the scan holds each
-// point, so its cuts stay with the anatomy, and its caps and shell are skinned with it. The skin is see-through below
+// three planes through one clipping group, with a cap on each open cut; a posed body is cut where the pose each cut was
+// placed in carries each point, so a cut is flat as it was placed and stays with the anatomy from there, or where the
+// pose drawn carries it, so the cut stands in the scene, and its caps and shell are skinned with it. The skin is
+// see-through below
 // full Opacity by a depth pass ahead of its colour, with its far side under it as a choice, or, with OIT on, by the
 // frame's sum of every layer, which needs no depth pass
 
@@ -112,11 +114,10 @@ export function createSurface({ events, renderer }: StyleContext): StyleDrawing 
     material.contextNode = samePosition
   }
 
-  // A posed body is cut at the rest position, where the scan holds each point, so that a cut stays the same section of
-  // the anatomy whatever the pose. Where the backend clips by distance, as the unposed meshes are cut, the posed
-  // meshes share their clipping group and their materials clip at the rest position by the same distances, so the two
-  // cuts' edges are alike; elsewhere they stand outside the group and each material tests the planes itself, the
-  // discard three itself falls back to there
+  // A posed body is cut by each vertex's distances inside the cuts, measured where each cut's pose carries it. Where
+  // the backend clips by distance, as the unposed meshes are cut, the posed meshes' materials clip by those distances
+  // in a clipping group of their own, so the two cuts' edges are alike; elsewhere they stand outside any group and each
+  // material tests the distances itself, the discard three itself falls back to there
   const byDistance = hasClipDistances(renderer)
   const cutTest = createCutTest()
 
@@ -148,23 +149,24 @@ export function createSurface({ events, renderer }: StyleContext): StyleDrawing 
       material.maskNode = kept ? shown.and(kept) : shown
     }
     made.bone.maskNode = kept
-    if (byDistance) for (const material of Object.values(made)) clipAtRest(material)
+    if (byDistance) for (const material of Object.values(made)) clipAtRest(material, cutTest.distances)
     posedMaterials = made
     return made
   }
   const materialsOf = (posed: Posed | null) => (posed ? posedMaterialsOf() : materials)
 
   // The meshes sit in one clipping group, whose three planes the cuts move in place, so the materials keep their
-  // three planes and never recompile; the caps sit outside it. A posed body's meshes sit in the group where they clip
-  // by distance, and otherwise in a group of their own, and its caps in theirs
+  // three planes and never recompile; the caps sit outside it. A posed body's meshes sit in a group of their own, which
+  // clips by their distances where the backend clips by distance, and its caps in theirs
   const planes: [Plane, Plane, Plane] = [new Plane(), new Plane(), new Plane()]
   const group = new ClippingGroup()
   group.clippingPlanes = planes
-  const posedGroup = byDistance ? group : new Group()
+  const fixedPlanes = distancePlanes()
+  const posedGroup = byDistance ? new ClippingGroup() : new Group()
+  if (posedGroup instanceof ClippingGroup) posedGroup.clippingPlanes = fixedPlanes
   const caps = createCaps(sampler)
-  const posedCaps = createPosedCaps(sampler, { planes, byDistance, test: cutTest })
-  root.add(group, caps.object, posedCaps.object)
-  if (posedGroup !== group) root.add(posedGroup)
+  const posedCaps = createPosedCaps(sampler, { planes: fixedPlanes, byDistance, test: cutTest })
+  root.add(group, posedGroup, caps.object, posedCaps.object)
 
   const drawn: Record<Drawable, Drawn | null> = { skin: null, bone: null, shell: null }
   const asked: Record<Drawable, Asked | null> = { skin: null, bone: null, shell: null }
@@ -363,12 +365,10 @@ export function createSurface({ events, renderer }: StyleContext): StyleDrawing 
       }
 
       if (shown) {
-        const cut = cutPlanes(shown.bounds.half, look.cuts)
-        cut.forEach(({ normal, constant }, n) => {
+        cutPlanes(shown.bounds.half, look.cuts).forEach(({ normal, constant }, n) => {
           planes[n].normal.set(...normal)
           planes[n].constant = constant
         })
-        cutTest.set(cut)
       }
 
       // Below full opacity, the near side's depth pass draws ahead of its colour and hides every layer but the
@@ -396,9 +396,13 @@ export function createSurface({ events, renderer }: StyleContext): StyleDrawing 
       caps.update(shown?.bounds ?? null, look.cuts, { shown: look.surface.caps && !posed, ...capsLook })
       posedCaps.update(posed, shown?.bounds ?? null, look.cuts, { shown: look.surface.caps, ...capsLook })
     },
+    // The posed meshes take the bones' matrices and the cuts' planes as the stage left them for this frame
     beforeFrame(camera) {
       headlight.position.copy(camera.position)
-      if (lastPosed) skinMatrices.copyFrom(lastPosed)
+      if (lastPosed) {
+        skinMatrices.copyFrom(lastPosed)
+        cutTest.set(lastPosed.cuts)
+      }
     },
     dispose() {
       gone = true
