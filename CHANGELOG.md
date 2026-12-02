@@ -2,6 +2,11 @@
 
 Version Release Notes
 
+## 0.12.0 - 2026-12-02
+
+- Cuts on the posed body in the surface and splats styles, each flat across the body in the pose it was set in and staying with that section of the anatomy as the body moves, its cap with it
+- Hold in the Motion folder, keeping each cut with its section of the anatomy or, switched off, fixed in space with the body moving through it
+
 ## 0.11.1 - 2026-12-01
 
 - Backend improvements
