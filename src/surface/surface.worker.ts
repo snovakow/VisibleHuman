@@ -4,7 +4,7 @@ import { meshIsosurface, type IsosurfaceMesh } from './marchingCubes.ts'
 import { meshRigged, meshRiggedShell, type RiggedMesh } from './rigMesh.ts'
 import { chainNames, jointNames } from '../rig/rig.ts'
 import { jointOfVoxel } from '../rig/owners.ts'
-import { capMesh } from './capGrid.ts'
+import { capMesh, heldCapMesh } from './capGrid.ts'
 import { meshRigidParts, skinMesh, type MeshSkinning } from './rigSkin.ts'
 import { isCapRequest, type CapRequest, type DistanceTiming, type SurfaceMessage, type SurfaceReply } from './surfaceWorker.ts'
 
@@ -106,7 +106,9 @@ function answerCap(request: CapRequest) {
   if (rig?.key !== request.rig.key) throw new Error(`The worker holds no rig ${request.rig.key}`)
   const start = performance.now()
   const { placement } = request.rig
-  const built = capMesh({ file: rig.file, placement, axis: request.axis, level: request.level })
+  const built = request.planes
+    ? heldCapMesh({ file: rig.file, placement, planes: request.planes })
+    : capMesh({ file: rig.file, placement, axis: request.axis, level: request.level })
   const skinning = skinMesh(built, rig.file, placement)
   const mesh = { positions: built.positions, normals: built.normals, indices: built.indices }
   const cap = { measures: built.measures, chains: built.chains }

@@ -3,7 +3,8 @@ import { test } from 'node:test'
 import type { Placement } from '../src/rig/pose.ts'
 import { noChain, wallMiddle, wallSlope, type RigCells } from '../src/rig/rigFile.ts'
 import type { RigGridCells } from '../src/rig/sampling.ts'
-import { capGrids, capMesh, capMiddle } from '../src/surface/capGrid.ts'
+import { jointPlaneCount, planeStride } from '../src/rig/cutPose.ts'
+import { capGrids, capMesh, capMiddle, heldCapMesh } from '../src/surface/capGrid.ts'
 import type { SceneAxes, Triple } from '../src/volume/format.ts'
 
 // The cap on a posed body's cut (src/surface/capGrid.ts): a grid in the cut's plane at rest for each chain the plane
@@ -138,4 +139,55 @@ void test('where two chains are one flesh with no wall, as about a shoulder, the
   }
   // The two columns either side of the border, along each row
   assert.equal(shared, 2 * size[1])
+})
+
+// A cut's planes for every joint, each joint's from its own plane, or the one given for the rest
+function planesOf(plane: { normal: Triple; constant: number }, own: Record<number, { normal: Triple; constant: number }> = {}) {
+  const planes = new Float32Array(jointPlaneCount)
+  for (let joint = 0; joint < jointPlaneCount / planeStride; joint++) {
+    const { normal, constant } = own[joint] ?? plane
+    planes.set([...normal, constant], joint * planeStride)
+  }
+  return planes
+}
+// How far a point lies inside a plane
+const inside = ({ normal, constant }: { normal: Triple; constant: number }, mesh: { positions: Float32Array }, v: number) =>
+  normal[0] * mesh.positions[v * 3] + normal[1] * mesh.positions[v * 3 + 1] + normal[2] * mesh.positions[v * 3 + 2] + constant
+
+// The plane across z at 9 mm, kept below it
+const across9 = { normal: [0, 0, -1] as Triple, constant: 9 }
+
+void test('a cut held in the scan\'s pose, every joint\'s plane its own, is meshed on its plane, a section for each chain a wall parts', () => {
+  const mesh = heldCapMesh({ file: rigOf(true), placement, planes: planesOf(across9) })
+  assert.equal(mesh.chains, 2)
+  assert.ok(mesh.indices.length > 0 && mesh.indices.every((index) => index < mesh.sides.length))
+  for (let v = 0; v < mesh.sides.length; v++) assert.ok(Math.abs(inside(across9, mesh, v)) < 1e-4, `vertex ${v} is off the plane`)
+  // Each side's measure crosses the middle where the wall crosses the plane, at x = 19 mm, as on the flat grid
+  for (let v = 0; v < mesh.sides.length; v++) {
+    const x = mesh.positions[v * 3]
+    if (Math.abs(x - 19) < 3) continue
+    const own = (mesh.sides[v] === 0) === x < 19
+    assert.equal(mesh.measures[v] > capMiddle, own, `vertex ${v} at x ${x} on side ${mesh.sides[v]}`)
+  }
+})
+
+void test('a cut held in a pose that turns one chain lies on each joint\'s own plane in its own flesh, and its sides meet between', () => {
+  // Joint 1, which holds chain 1, turns the plane: tilted along x through (30, 9, 9)
+  const length = Math.hypot(0.3, 1)
+  const turned = { normal: [-0.3 / length, 0, -1 / length] as Triple, constant: (0.3 * 30 + 9) / length }
+  const mesh = heldCapMesh({ file: rigOf(false, true), placement, planes: planesOf(across9, { 1: turned }) })
+  assert.equal(mesh.chains, 2)
+  let near = 0
+  for (let v = 0; v < mesh.sides.length; v++) {
+    const x = mesh.positions[v * 3]
+    // Between the two chains' cells, where the cube spans both, the section runs from one plane to the other
+    if (x > 18 && x < 20) {
+      near++
+      continue
+    }
+    const side = x <= 18 ? 0 : 1
+    assert.equal(mesh.sides[v], side, `vertex ${v} at x ${x}`)
+    assert.ok(Math.abs(inside(side === 0 ? across9 : turned, mesh, v)) < 1e-4, `vertex ${v} at x ${x} is off its joint's plane`)
+  }
+  assert.ok(near > 0)
 })

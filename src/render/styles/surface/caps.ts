@@ -3,6 +3,7 @@ import { attribute, Discard, float, Fn, If, positionWorld, select, uniform, vec4
 import { ClippingGroup, MeshBasicNodeMaterial, type Node } from 'three/webgpu'
 import { capMiddle } from '../../../surface/capGrid.ts'
 import { capKinds, requestSurface } from '../../../surface/surfaceWorker.ts'
+import { jointPlaneCount } from '../../../rig/cutPose.ts'
 import { boneDensity } from '../../../volume/density.ts'
 import { bodyCoverage } from '../../../volume/format.ts'
 import type { Bounds } from '../../../volume/levels.ts'
@@ -124,17 +125,23 @@ export function createCaps(sampler: BodySampler): Caps {
   }
 }
 
-// The caps on a posed body's cuts, which the pose carries with the anatomy: each the section through the body where the
-// scan holds it, a grid in its cut's plane at rest with one part for each chain the plane meets, skinned as each
-// chain's flesh, coloured and ended at the skin as the unposed caps are, at the rest position, and ended where one
-// chain's flesh meets another's across a wall by that chain's side of the walls' measure. A cap is cut by the other
-// two cuts by the posed meshes' distances: by the same clip distances where the backend has them, in a clipping group
-// of the two other fixed planes, or else by its material's own test. Each is made again by the mesh worker
-// whenever its cut moves, the last one shown until the next arrives, so that dragging a cut never holds the page
-// up
+// The caps on a posed body's cuts, which the pose carries with the anatomy: each the surface where its cut's distance
+// is nothing, in the pose the cut is tested in, with one part for each chain it meets, skinned as each chain's flesh,
+// coloured and ended at the skin as the unposed caps are, at the rest position, and ended where one chain's flesh
+// meets another's across a wall by that chain's side of the walls' measure. For a cut tested in the scan's pose it's a
+// grid in the cut's plane as the scan holds it; for one tested in another pose, meshed over the rig's grid where its
+// joints' planes cross nothing, so it's flat in the scene in that pose and bends with the flesh in every other. A cap
+// is cut by the other two cuts by the posed meshes' distances: by the same clip distances where the backend has them,
+// in a clipping group of the two other fixed planes, or else by its material's own test. Each is made again by the
+// mesh worker whenever its cut moves or the pose it's tested in changes, the last one shown until the next arrives, so
+// that dragging a cut never holds the page up. A cut that stands in the scene as the bones turn, with Hold off, is
+// another section on every frame they turn, so its cap is left out while they do and made once they stand still
 export interface PosedCaps {
   readonly object: Group
+  // Notes the posed body, its bounds, the cuts and the look; the caps follow them as the next frame is readied
   update(posed: Posed | null, bounds: Bounds | null, cuts: Cuts, look: CapsLook): void
+  // Brings each cap up to date with its cut and the planes the stage has set for this frame
+  frame(): void
   dispose(): void
 }
 
@@ -144,8 +151,8 @@ interface PosedCap {
   name: keyof Cuts
   material: MeshBasicNodeMaterial
   holder: Group
-  asked: { posed: Posed; level: number; order: number; cancel: () => void } | null
-  drawn: { posed: Posed; level: number; order: number; mesh: SkinnedMesh } | null
+  asked: { posed: Posed; level: number; version: number; order: number; cancel: () => void } | null
+  drawn: { posed: Posed; level: number; version: number; order: number; mesh: SkinnedMesh } | null
   // The posed body it's wanted for while shown
   wanted: Posed | null
 }
@@ -202,9 +209,13 @@ export function createPosedCaps(sampler: BodySampler, clip: { planes: readonly [
   // shell's distances it holds; so a cap dragged without a pause follows it
   let gone = false
   let asks = 0
-  const ask = (cap: PosedCap, posed: Posed, level: number) => {
-    const pending = requestSurface({ kind: capKinds[cap.name], axis: cutAxes[cap.name], level, rig: { key: posed.key, placement: posed.placement } })
-    const asked = { posed, level, order: ++asks, cancel: () => pending.cancel() }
+  const ask = (cap: PosedCap, posed: Posed, level: number, n: number) => {
+    const version = posed.cuts.versions[n]
+    const offset = n * jointPlaneCount
+    const planes = posed.cuts.bent[n] ? posed.cuts.planes.slice(offset, offset + jointPlaneCount) : undefined
+    const rig = { key: posed.key, placement: posed.placement }
+    const pending = requestSurface({ kind: capKinds[cap.name], axis: cutAxes[cap.name], level, rig, ...(planes ? { planes } : {}) })
+    const asked = { posed, level, version, order: ++asks, cancel: () => pending.cancel() }
     cap.asked = asked
     pending.result.then(
       ({ mesh: built, skinning, cap: sections, milliseconds }) => {
@@ -222,15 +233,19 @@ export function createPosedCaps(sampler: BodySampler, clip: { planes: readonly [
           forget(cap.holder, cap.drawn.mesh)
         }
         cap.holder.add(mesh)
-        cap.drawn = { posed, level, order: asked.order, mesh }
+        cap.drawn = { posed, level, version, order: asked.order, mesh }
         console.info(
-          `VisibleHuman: the posed ${cap.name} cap, ${(built.positions.length / 3).toLocaleString('en')} vertices in ${sections.chains} ` +
-            `chains' sections, built in ${Math.round(milliseconds)} ms`,
+          `VisibleHuman: the posed ${cap.name} cap${planes ? ', in the pose its cut is held in' : ''}, ` +
+            `${(built.positions.length / 3).toLocaleString('en')} vertices in ${sections.chains} chains' sections, built in ${Math.round(milliseconds)} ms`,
         )
       },
       (error: unknown) => console.warn(`VisibleHuman: the ${cap.name} cap couldn't be built: ${String(error)}`),
     )
   }
+
+  // What the caps were last handed, and the bones' turns as the last frame drew them
+  let noted: { posed: Posed | null; bounds: Bounds | null; cuts: Cuts; shown: boolean } | null = null
+  let turnsSeen = -1
 
   return {
     object,
@@ -238,25 +253,36 @@ export function createPosedCaps(sampler: BodySampler, clip: { planes: readonly [
       opacity.value = look.opacity
       solidFrom.value = look.solidFrom
       const transparent = look.opacity < 1
-      const levels = bounds ? cutLevels(bounds.half, cuts) : null
       for (const cap of caps) {
-        if (cap.material.transparent !== transparent) {
-          cap.material.transparent = transparent
-          cap.material.needsUpdate = true
-        }
-        const shown = posed !== null && levels !== null && look.shown && cuts[cap.name] > 0
-        cap.wanted = shown ? posed : null
-        if (!shown) {
+        if (cap.material.transparent === transparent) continue
+        cap.material.transparent = transparent
+        cap.material.needsUpdate = true
+      }
+      noted = { posed, bounds, cuts, shown: look.shown }
+    },
+    frame() {
+      if (!noted) return
+      const { posed, bounds, cuts } = noted
+      const levels = bounds ? cutLevels(bounds.half, cuts) : null
+      // With Hold off, the bones turning since the last frame moves every open cut through the body
+      const turning = posed !== null && !posed.cuts.held && posed.turns !== turnsSeen
+      turnsSeen = posed?.turns ?? -1
+      cutOrder.forEach(([name, n]) => {
+        const cap = caps[n]
+        const shown = posed !== null && levels !== null && noted?.shown === true && cuts[name] > 0
+        cap.wanted = shown && !turning ? posed : null
+        if (!shown || turning) {
           drop(cap)
-          continue
+          return
         }
-        const level = levels[cap.name]
+        const level = levels[name]
+        const version = posed.cuts.versions[n]
         const wanted = cap.asked ?? cap.drawn
-        if (wanted && wanted.posed === posed && wanted.level === level) continue
+        if (wanted && wanted.posed === posed && wanted.level === level && wanted.version === version) return
         // A cap of another posed body goes at once; one of this body stays until the next arrives
         if (cap.drawn && cap.drawn.posed !== posed) drop(cap)
-        ask(cap, posed, level)
-      }
+        ask(cap, posed, level, n)
+      })
     },
     dispose() {
       gone = true

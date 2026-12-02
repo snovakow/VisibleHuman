@@ -1,3 +1,5 @@
+import { edgeTable, triTable } from 'three/addons/objects/MarchingCubes.js'
+import { planeStride } from '../rig/cutPose.ts'
 import type { Placement } from '../rig/pose.ts'
 import { noChain } from '../rig/rigFile.ts'
 import { chainsOnGrid, sideMeasure, type RigGridCells, type SourceGrid } from '../rig/sampling.ts'
@@ -178,4 +180,246 @@ export function capMesh(input: CapInput) {
     vertex += grid.measures.length
   }
   return { positions, normals, indices, measures, sides, chains: grids.length }
+}
+
+// The cap on a cut tested in a pose other than the scan's: the surface where the cut's distance is nothing, as that
+// pose carries each point of the scan (cutPose.ts), flat in the scene in that pose and bent in the scan wherever the
+// pose turns the flesh. The distance is worked out at each of the rig's cells from its own two joints and share, or, for
+// a chain across a wall from the cell, from the joints of that chain's flesh beside the wall, which the cell keeps,
+// and meshed by marching cubes where it crosses nothing, once for each chain, over the cubes whose corners all lie
+// within the rig's reach. As on the flat grid, each vertex carries its chain's side of the walls' measure, so the pixel
+// stage ends each chain's section at a wall, and is skinned as its chain's flesh, or, where it lies wholly in another
+// chain's flesh with no wall between, as that chain's, so the sections meet about a shoulder or a hip
+export interface HeldCapInput {
+  file: RigGridCells
+  placement: Placement
+  // The cut's plane for each joint, planeStride numbers a joint in jointNames' order
+  planes: ArrayLike<number>
+}
+
+// What the held cap is worked out in, kept from one cap to the next, since each is a body's whole rig grid
+let scratch: { own: Float32Array; across: Float32Array; flags: Uint8Array; rowFlags: Uint8Array; rowFirst: Int32Array; rowLast: Int32Array } | null = null
+function scratchFor(count: number, rows: number) {
+  if (scratch?.own.length !== count || scratch.rowFlags.length !== rows) {
+    scratch = {
+      own: new Float32Array(count),
+      across: new Float32Array(count),
+      flags: new Uint8Array(count),
+      rowFlags: new Uint8Array(rows),
+      rowFirst: new Int32Array(rows),
+      rowLast: new Int32Array(rows),
+    }
+  }
+  return scratch
+}
+
+// The corners of a cube by their steps along i, j and k, and its edges by their lower corner and their axis, in the
+// order marching cubes' tables number them
+const cubeCorners = [
+  [0, 0, 0],
+  [1, 0, 0],
+  [1, 1, 0],
+  [0, 1, 0],
+  [0, 0, 1],
+  [1, 0, 1],
+  [1, 1, 1],
+  [0, 1, 1],
+] as const
+const cubeEdges = [
+  [0, 0],
+  [1, 1],
+  [3, 0],
+  [0, 1],
+  [4, 0],
+  [5, 1],
+  [7, 0],
+  [4, 1],
+  [0, 2],
+  [1, 2],
+  [2, 2],
+  [3, 2],
+] as const
+
+export function heldCapMesh({ file, placement, planes }: HeldCapInput) {
+  const { size, spacing, origin, cells } = file
+  const [nx, ny, nz] = size
+  const nxy = nx * ny
+  const count = nxy * nz
+  const strides = [1, nx, nxy]
+  const { chain, otherChain: other, wall } = cells
+
+  // Where a cell's centre lies in the scene: along each scene axis, a step for each cell along its source axis
+  const sceneSteps = sceneAxisNames.map((name, at) => {
+    const { source, sign } = placement.axes[name]
+    return { source, step: sign * spacing[source], first: sign * (origin[source] - placement.origin[source]) - placement.center[at] }
+  })
+  const sceneOf = (n: number, scene: number) => {
+    const { source, step, first } = sceneSteps[scene]
+    const along = source === 0 ? n % nx : source === 1 ? Math.floor(n / nx) % ny : Math.floor(n / nxy)
+    return first + along * step
+  }
+  // Each scene coordinate's step for a step along i, j and k
+  const stepOf = (source: number) => sceneSteps.map((each) => (each.source === source ? each.step : 0))
+  const [di, dj, dk] = [stepOf(0), stepOf(1), stepOf(2)]
+  const first = sceneSteps.map((each) => each.first)
+
+  // Each cell's distance by its own two joints and the first one's share of 255, and by its other side's where it
+  // records a wall; and, as bits, whether either is below nothing, either at or above it, or the cell is beyond the rig
+  const planeAt = (joint: number, x: number, y: number, z: number) => {
+    const p = joint * planeStride
+    return planes[p] * x + planes[p + 1] * y + planes[p + 2] * z + planes[p + 3]
+  }
+  // Each row of cells along i also keeps the bits of its cells within the rig's reach, and where they start and end
+  const { own, across, flags, rowFlags, rowFirst, rowLast } = scratchFor(count, ny * nz)
+  const below = 1
+  const above = 2
+  const beyond = 4
+  rowFlags.fill(0)
+  for (let k = 0, n = 0; k < nz; k++) {
+    for (let j = 0; j < ny; j++) {
+      let x = first[0] + j * dj[0] + k * dk[0]
+      let y = first[1] + j * dj[1] + k * dk[1]
+      let z = first[2] + j * dj[2] + k * dk[2]
+      const row = j + ny * k
+      rowFirst[row] = nx
+      rowLast[row] = -1
+      for (let i = 0; i < nx; i++, n++, x += di[0], y += di[1], z += di[2]) {
+        if (chain[n] === noChain) {
+          flags[n] = beyond
+          continue
+        }
+        if (rowFirst[row] === nx) rowFirst[row] = i
+        rowLast[row] = i
+        const share = cells.weight[n] / 255
+        const mine = share * planeAt(cells.jointA[n], x, y, z) + (1 - share) * planeAt(cells.jointB[n], x, y, z)
+        own[n] = mine
+        let flag = mine < 0 ? below : above
+        if (other[n] !== noChain) {
+          const otherShare = cells.otherWeight[n] / 255
+          const theirs = otherShare * planeAt(cells.otherJointA[n], x, y, z) + (1 - otherShare) * planeAt(cells.otherJointB[n], x, y, z)
+          across[n] = theirs
+          flag |= theirs < 0 ? below : above
+        }
+        flags[n] = flag
+        rowFlags[row] |= flag
+      }
+    }
+  }
+
+  // The cubes the distance may cross nothing in, for some chain, with every corner within the rig's reach
+  const offsets = cubeCorners.map(([i, j, k]) => i + j * nx + k * nxy)
+  const [o1, o2, o3, o4, o5, o6, o7] = offsets.slice(1)
+  // and, for each, the chains its corners lie in or across a wall from, a bit each
+  const crossed: number[] = []
+  const chainsOf: number[] = []
+  let met = 0
+  for (let k = 0; k < nz - 1; k++) {
+    for (let j = 0; j < ny - 1; j++) {
+      // Only where the four rows a cube's corners lie on all reach into the rig, and between them cross nothing
+      const r0 = j + ny * k
+      const r1 = r0 + 1
+      const r2 = r0 + ny
+      const r3 = r2 + 1
+      if (((rowFlags[r0] | rowFlags[r1] | rowFlags[r2] | rowFlags[r3]) & (below | above)) !== (below | above)) continue
+      const start = Math.max(rowFirst[r0], rowFirst[r1], rowFirst[r2], rowFirst[r3])
+      const end = Math.min(rowLast[r0], rowLast[r1], rowLast[r2], rowLast[r3])
+      for (let i = start, base = start + j * nx + k * nxy; i < end; i++, base++) {
+        const all = flags[base] | flags[base + o1] | flags[base + o2] | flags[base + o3] | flags[base + o4] | flags[base + o5] | flags[base + o6] | flags[base + o7]
+        if ((all & beyond) !== 0 || (all & (below | above)) !== (below | above)) continue
+        let here = 0
+        for (const offset of offsets) {
+          here |= 1 << chain[base + offset]
+          if (other[base + offset] !== noChain) here |= 1 << other[base + offset]
+        }
+        crossed.push(base)
+        chainsOf.push(here)
+        met |= here
+      }
+    }
+  }
+
+  // A cell's measure on a side, the chain it's skinned as for that side, and its distance so skinned
+  const measureOf = (n: number, side: number) => sideMeasure(chain[n], other[n], wall[n], side)
+  const skinnedAs = (n: number, side: number) => (measureOf(n, side) === 0 ? wholeChain(chain[n], other[n], wall[n], side) : side)
+  const distanceOf = (n: number, side: number) => {
+    const as = skinnedAs(n, side)
+    return chain[n] !== as && other[n] === as ? across[n] : own[n]
+  }
+  // The way the distance grows at a cell, its joints' planes' normals by their shares, for the vertex's normal
+  const normalAt = (n: number, side: number, into: number[]) => {
+    const as = skinnedAs(n, side)
+    const isAcross = chain[n] !== as && other[n] === as
+    const share = (isAcross ? cells.otherWeight[n] : cells.weight[n]) / 255
+    const a = (isAcross ? cells.otherJointA[n] : cells.jointA[n]) * planeStride
+    const b = (isAcross ? cells.otherJointB[n] : cells.jointB[n]) * planeStride
+    for (let axis = 0; axis < 3; axis++) into[axis] = share * planes[a + axis] + (1 - share) * planes[b + axis]
+    const length = Math.hypot(into[0], into[1], into[2]) || 1
+    for (let axis = 0; axis < 3; axis++) into[axis] /= length
+  }
+
+  const positions: number[] = []
+  const normals: number[] = []
+  const measures: number[] = []
+  const sides: number[] = []
+  const indices: number[] = []
+  const made = new Map<number, number>()
+  const normal = [0, 0, 0]
+  let chains = 0
+  const values = new Float64Array(8)
+  const edgeVertex = new Int32Array(12)
+  for (let side = 0; met >> side !== 0; side++) {
+    if (!(met & (1 << side))) continue
+    const triangles = indices.length
+    for (let at = 0; at < crossed.length; at++) {
+      if (!(chainsOf[at] & (1 << side))) continue
+      const base = crossed[at]
+      let reaches = false
+      let cube = 0
+      for (let corner = 0; corner < 8; corner++) {
+        const n = base + offsets[corner]
+        if (measureOf(n, side) > capMiddle) reaches = true
+        values[corner] = distanceOf(n, side)
+        if (values[corner] < 0) cube |= 1 << corner
+      }
+      if (!reaches) continue
+      const edges = edgeTable[cube]
+      if (edges === 0) continue
+      for (let edge = 0; edge < 12; edge++) {
+        if (!(edges & (1 << edge))) continue
+        const [corner, axis] = cubeEdges[edge]
+        const a = base + offsets[corner]
+        const key = (a * 3 + axis) * 8 + side
+        const found = made.get(key)
+        if (found !== undefined) {
+          edgeVertex[edge] = found
+          continue
+        }
+        const b = a + strides[axis]
+        const fa = distanceOf(a, side)
+        const fb = distanceOf(b, side)
+        const t = fa === fb ? 0.5 : fa / (fa - fb)
+        const near = t < 0.5 ? a : b
+        for (let scene = 0; scene < 3; scene++) positions.push(sceneOf(a, scene) + t * (sceneOf(b, scene) - sceneOf(a, scene)))
+        normalAt(near, side, normal)
+        normals.push(normal[0], normal[1], normal[2])
+        measures.push(measureOf(a, side) + t * (measureOf(b, side) - measureOf(a, side)))
+        sides.push(skinnedAs(near, side))
+        const vertex = sides.length - 1
+        made.set(key, vertex)
+        edgeVertex[edge] = vertex
+      }
+      for (let entry = cube * 16; triTable[entry] !== -1; entry += 3) {
+        indices.push(edgeVertex[triTable[entry]], edgeVertex[triTable[entry + 1]], edgeVertex[triTable[entry + 2]])
+      }
+    }
+    if (indices.length > triangles) chains++
+  }
+  return {
+    positions: Float32Array.from(positions),
+    normals: Float32Array.from(normals),
+    indices: Uint32Array.from(indices),
+    measures: Float32Array.from(measures),
+    sides: Uint8Array.from(sides),
+    chains,
+  }
 }

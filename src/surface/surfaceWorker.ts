@@ -47,9 +47,10 @@ interface ShellRequest extends GridRequest {
   rig?: RigRequest
 }
 
-// The cap on one of a posed body's cuts: its sections in the cut's plane as the scan holds it, one for each chain the
-// plane meets, on the rig's own grid, skinned to the rig the worker holds. Each cut's is a kind of its own, so that a
-// newer one replaces only that cut's still waiting
+// The cap on one of a posed body's cuts: its sections, one for each chain the cut meets, on the rig's own grid, skinned
+// to the rig the worker holds: in the cut's plane as the scan holds it, or, for a cut tested in another pose, where
+// its joints' planes cross nothing. Each cut's is a kind of its own, so that a newer one replaces only that cut's still
+// waiting
 export const capKinds = { axial: 'axialCap', coronal: 'coronalCap', sagittal: 'sagittalCap' } as const
 export type CapKind = (typeof capKinds)[keyof typeof capKinds]
 export interface CapRequest {
@@ -58,6 +59,8 @@ export interface CapRequest {
   axis: 0 | 1 | 2
   level: number
   rig: { key: string; placement: Placement }
+  // The cut's plane for each joint in the pose it's tested in (cutPose.ts), or none for the scan's pose
+  planes?: Float32Array
 }
 
 // What the worker is asked for: a surface of the kind, on the grid given, or a cap

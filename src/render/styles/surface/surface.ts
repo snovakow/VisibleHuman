@@ -396,13 +396,15 @@ export function createSurface({ events, renderer }: StyleContext): StyleDrawing 
       caps.update(shown?.bounds ?? null, look.cuts, { shown: look.surface.caps && !posed, ...capsLook })
       posedCaps.update(posed, shown?.bounds ?? null, look.cuts, { shown: look.surface.caps, ...capsLook })
     },
-    // The posed meshes take the bones' matrices and the cuts' planes as the stage left them for this frame
+    // The posed meshes take the bones' matrices and the cuts' planes as the stage left them for this frame, and the
+    // caps are asked for where a cut, or the pose it's tested in, has changed
     beforeFrame(camera) {
       headlight.position.copy(camera.position)
       if (lastPosed) {
         skinMatrices.copyFrom(lastPosed)
         cutTest.set(lastPosed.cuts)
       }
+      posedCaps.frame()
     },
     dispose() {
       gone = true
