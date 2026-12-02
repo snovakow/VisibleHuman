@@ -16,10 +16,14 @@ import {
   vec3,
   vec4,
 } from 'three/tsl'
+import { heldDistance, jointPlaneCount } from '../../../rig/cutPose.ts'
+import type { SplatSkinning } from '../../../rig/cellSkinning.ts'
+import { mostJoints } from '../../../rig/sampling.ts'
 import type { Triple } from '../../../volume/format.ts'
 import type { Level } from '../../../volume/levels.ts'
 import { cutLimits, type Cuts } from '../../cuts.ts'
 import type { DepthCue } from '../../depthCue.ts'
+import type { PosedCuts } from '../../posed.ts'
 
 // The cell table: one RGBA texel per cell of a level, in splat order, which the splats' colour node reads by the cell's
 // index, carried in the splat's own colour bytes. Those bytes are copied into the splat's storage when it's built and
@@ -33,10 +37,19 @@ const fullByte = byteRange - 1
 // A fixed width, a power of two within WebGPU's default limit of 8192 texels, with as many rows as the cells need
 const tableWidth = 4096
 
-// What the table's alpha is painted from
+// What the table's alpha is painted from: Opacity and the cuts, and, for a posed body's level, its cuts' planes and
+// their count as the stage last set them
 export interface TablePaint {
   opacity: number
   cuts: Cuts
+  planes?: { of: PosedCuts; version: number }
+}
+
+// A posed body's level is cut where each cut's pose carries its cells: its cuts' planes, and the joints and shares its
+// cells are skinned by
+export interface HeldPaint {
+  cuts: PosedCuts
+  skinning: Pick<SplatSkinning, 'joints' | 'weights'>
 }
 
 export interface CellTable {
@@ -47,10 +60,12 @@ export interface CellTable {
 }
 
 // Whether a table is painted from the same values as those given
-export function isPainted({ painted }: CellTable, { opacity, cuts }: TablePaint) {
+export function isPainted({ painted }: CellTable, { opacity, cuts, planes }: TablePaint) {
   return (
     painted !== null &&
     painted.opacity === opacity &&
+    painted.planes?.of === planes?.of &&
+    painted.planes?.version === planes?.version &&
     painted.cuts.axial === cuts.axial &&
     painted.cuts.coronal === cuts.coronal &&
     painted.cuts.sagittal === cuts.sagittal
@@ -74,20 +89,39 @@ export function createCellTable({ count, colors }: Level): CellTable {
 // Paints every cell's alpha: none on a cut's far side, and elsewhere Opacity's share of the cell's coverage, so a cell
 // the skin runs through is as opaque as it's covered and the surface's lattice of whole cells fades at its steps
 // instead of showing them as contour rings. The centres are centred on the bounds, so half holds the bounds' half
-// extents along x, y and z, which the cuts' planes run across
-export function paintCellTable(table: CellTable, { count, centers, coverage }: Level, half: Triple, paint: TablePaint) {
+// extents along x, y and z, which the cuts' planes run across. A posed body's level is given its cuts' planes: a cut
+// tested in a pose other than the scan's cuts each cell by its joints' planes at its rest centre, summed by its shares,
+// and one tested in the scan's pose cuts it by the plane, as an unposed level is cut
+export function paintCellTable(table: CellTable, { count, centers, coverage }: Level, half: Triple, paint: TablePaint, held?: HeldPaint) {
   const { bytes } = table
   const { opacity } = paint
   // Axial keeps what's below its plane, Coronal what's behind its own, and Sagittal what's to the left of its own
   const { top, front, right } = cutLimits(half, paint.cuts)
-  for (let n = 0; n < count; n++) {
-    const x = centers[n * 3]
-    const y = centers[n * 3 + 1]
-    const z = centers[n * 3 + 2]
-    bytes[n * bytesPerCell + 3] = y > top || z > front || x < right ? 0 : Math.round(opacity * coverage[n])
+  const bent = held?.cuts.bent ?? [false, false, false]
+  if (held && (bent[0] || bent[1] || bent[2])) {
+    const { planes } = held.cuts
+    const { joints, weights } = held.skinning
+    for (let n = 0; n < count; n++) {
+      const x = centers[n * 3]
+      const y = centers[n * 3 + 1]
+      const z = centers[n * 3 + 2]
+      const at = n * mostJoints
+      const cut =
+        (bent[0] ? heldDistance(planes, 0, joints, weights, at, mostJoints, x, y, z) < 0 : y > top) ||
+        (bent[1] ? heldDistance(planes, jointPlaneCount, joints, weights, at, mostJoints, x, y, z) < 0 : z > front) ||
+        (bent[2] ? heldDistance(planes, 2 * jointPlaneCount, joints, weights, at, mostJoints, x, y, z) < 0 : x < right)
+      bytes[n * bytesPerCell + 3] = cut ? 0 : Math.round(opacity * coverage[n])
+    }
+  } else {
+    for (let n = 0; n < count; n++) {
+      const x = centers[n * 3]
+      const y = centers[n * 3 + 1]
+      const z = centers[n * 3 + 2]
+      bytes[n * bytesPerCell + 3] = y > top || z > front || x < right ? 0 : Math.round(opacity * coverage[n])
+    }
   }
   table.texture.needsUpdate = true
-  table.painted = { opacity, cuts: { ...paint.cuts } }
+  table.painted = { opacity, cuts: { ...paint.cuts }, ...(paint.planes ? { planes: { ...paint.planes } } : {}) }
 }
 
 // Writes a cell's index into its splat's colour bytes, with a full alpha, which three's antialiasing compensation

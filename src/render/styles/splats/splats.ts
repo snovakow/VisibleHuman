@@ -1,7 +1,7 @@
 import { AdditiveBlending, Group, type BufferGeometry } from 'three'
 import { GaussianSplat } from 'three/addons/objects/GaussianSplat.js'
 import { createGaussianSplatGeometry, writeCovariance } from 'three/addons/utils/GaussianSplatUtils.js'
-import type { PosedLevel } from '../../../rig/cellSkinning.ts'
+import type { PosedLevel, SplatSkinning } from '../../../rig/cellSkinning.ts'
 import type { Volume } from '../../../volume/format.ts'
 import { levelOf, type Detail, type Level } from '../../../volume/levels.ts'
 import type { DepthCue } from '../../depthCue.ts'
@@ -9,7 +9,7 @@ import type { Blend } from '../../look.ts'
 import type { Posed } from '../../posed.ts'
 import { whenFirstDrawn, type StyleContext, type StyleDrawing } from '../style.ts'
 import { isSorted } from './blend.ts'
-import { cellColor, createCellTable, isPainted, paintCellTable, writeCellIndex, type CellTable } from './cellTable.ts'
+import { cellColor, createCellTable, isPainted, paintCellTable, writeCellIndex, type CellTable, type TablePaint } from './cellTable.ts'
 import { createSplatPoser, type SplatPoser } from './poser.ts'
 import { freeSplatBuffers } from './threeSplat.ts'
 
@@ -27,13 +27,14 @@ import { freeSplatBuffers } from './threeSplat.ts'
 const sigmaPerSpacing = 0.5
 
 // A level's splat, the source geometry it was built from, its cell table, the level it was built from, and, for a
-// posed body's level, its poser
+// posed body's level, its poser and its cells' skinning, which the cuts are tested by
 interface BuiltLevel {
   splat: GaussianSplat
   geometry: BufferGeometry
   table: CellTable
   from: Level
   poser: SplatPoser | null
+  skinning: SplatSkinning | null
 }
 
 // What every level built so far was built at
@@ -46,7 +47,7 @@ interface BuiltAt {
 // One round splat per cell of a level, at the cell's centre, with its colour bytes carrying the cell's index into the
 // level's cell table, which holds its colour and its alpha, blended as Blend asks. A posed level's splat is given a
 // copy of the centres to move, so that the table, and the cuts it's painted with, keep reading the rest ones
-function buildLevel(level: Level, size: number, blend: Blend, cue: DepthCue, posing: boolean): Omit<BuiltLevel, 'poser'> {
+function buildLevel(level: Level, size: number, blend: Blend, cue: DepthCue, posing: boolean): Omit<BuiltLevel, 'poser' | 'skinning'> {
   const { count } = level
   const centers = posing ? level.centers.slice() : level.centers
   const sigma = splatSigma(level, size)
@@ -96,8 +97,11 @@ export function createSplats({ renderer, camera, webgpu, cue, events }: StyleCon
     built.clear()
     builtAt = null
   }
-  // The posed body drawn, whose bones the shown splat's poser follows
+  // The posed body drawn, whose bones the shown splat's poser follows and whose cuts its table is painted by, and what
+  // the shown level's table is painted from
   let posedNow: Posed | null = null
+  let paintNow: { level: BuiltLevel; half: readonly [number, number, number]; paint: TablePaint & { planes: { of: Posed['cuts']; version: number } } } | null =
+    null
 
   return {
     object: group,
@@ -126,7 +130,7 @@ export function createSplats({ renderer, camera, webgpu, cue, events }: StyleCon
           posed && posedLevel
             ? createSplatPoser(made.splat, source.centers, posedLevel.skinning, 2 * splatSigma(source, size), renderer, webgpu)
             : null
-        const level = { ...made, poser }
+        const level = { ...made, poser, skinning: posed && posedLevel ? posedLevel.skinning : null }
         whenFirstDrawn(level.splat, () => events.drawn(volume))
         group.add(level.splat)
         // Posed before it's first drawn or sorted, so that its first sort, and the fallback's copy of its centres
@@ -140,14 +144,22 @@ export function createSplats({ renderer, camera, webgpu, cue, events }: StyleCon
       }
       for (const [each, { splat }] of built) splat.visible = each === detail
 
+      // A posed level's table is painted as the frame is readied, once the stage has set the cuts' planes for it
       const shown = built.get(detail)
       const paint = { opacity, cuts: look.cuts }
-      if (shown && source && !isPainted(shown.table, paint)) paintCellTable(shown.table, source, bounds.half, paint)
+      paintNow = shown && posed && shown.skinning ? { level: shown, half: bounds.half, paint: { ...paint, planes: { of: posed.cuts, version: -1 } } } : null
+      if (shown && source && !paintNow && !isPainted(shown.table, paint)) paintCellTable(shown.table, source, bounds.half, paint)
     },
-    // The shown splat follows the bones once they've turned since it was last posed
+    // The shown splat follows the bones once they've turned since it was last posed, and its table the cuts' planes
+    // once they've changed since it was last painted
     beforeFrame() {
       if (!posedNow) return
       for (const { splat, poser } of built.values()) if (splat.visible && poser) poser.pose(posedNow)
+      const skinning = paintNow?.level.skinning
+      if (!paintNow || !skinning) return
+      const { level, half, paint } = paintNow
+      paint.planes.version = paint.planes.of.version
+      if (!isPainted(level.table, paint)) paintCellTable(level.table, level.from, half, paint, { cuts: paint.planes.of, skinning })
     },
     dispose: clear,
   }
