@@ -161,9 +161,8 @@ export const styleMoves = (style: unknown): boolean => movingStyles.some((each) 
 // bones about it, and otherwise each point moves with one joint
 const bendingStyles: readonly Style[] = ['volume', 'raytrace']
 export const styleBends = (style: unknown): boolean => bendingStyles.some((each) => each === style)
-// The styles that hold a posed body's cuts in the pose each was placed in, where Hold changes the picture; the volume
-// and the raytrace cut where the scan holds each point
-const holdingStyles: readonly Style[] = ['surface', 'splats']
+// The styles that hold a posed body's cuts in the pose each was placed in, where Hold changes the picture: all four
+const holdingStyles: readonly Style[] = ['surface', 'splats', 'volume', 'raytrace']
 export const styleHolds = (style: unknown): boolean => holdingStyles.some((each) => each === style)
 
 // Whether what the body is drawn in changes over time, so that playing it, its speed and a step change what's drawn:

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { styleBends, useStore } from '../src/store.ts'
+import { styleBends, styleHolds, useStore } from '../src/store.ts'
 import { axesFromBytes, cellCount, cellIndex, writeVolume, type Triple, type Volume } from '../src/volume/format.ts'
 
 // The store's state as the panel drives it from one body and level to another: what's picked against what's drawn,
@@ -161,4 +161,19 @@ void test('Bend shows in the volume and the raytrace alone, and its pick is kept
   assert.equal(state().bendFlesh, false)
   state().setBendFlesh(true)
   assert.equal(state().bendFlesh, true)
+})
+
+void test('Hold shows in all four styles, and its pick is kept across a change of style and body and back', async () => {
+  assert.deepEqual(['splats', 'volume', 'raytrace', 'surface', 'none'].map(styleHolds), [true, true, true, true, false])
+  await load('plain', null)
+  state().setOptions({ style: 'raytrace' })
+  assert.equal(state().holdCuts, true)
+  state().setHoldCuts(false)
+  state().setOptions({ style: 'volume' })
+  await load('scanned', null)
+  await load('plain', null)
+  state().setOptions({ style: 'splats' })
+  assert.equal(state().holdCuts, false)
+  state().setHoldCuts(true)
+  assert.equal(state().holdCuts, true)
 })
