@@ -2,6 +2,11 @@
 
 Version Release Notes
 
+## 0.13.0 - 2026-12-03
+
+- Cuts on the posed body in the volume and raytrace styles, each flat across the body in the pose it was set in and staying with that section of the anatomy as the body moves
+- Hold in the volume and raytrace styles, keeping each cut with its section of the anatomy or, switched off, fixed in space with the body moving through it
+
 ## 0.12.0 - 2026-12-02
 
 - Cuts on the posed body in the surface and splats styles, each flat across the body in the pose it was set in and staying with that section of the anatomy as the body moves, its cap with it
