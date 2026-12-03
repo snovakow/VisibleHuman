@@ -40,7 +40,10 @@ import { emptyTexture } from './textures.ts'
 // whichever chain's it is, and goes on through a stretch the blend has folded over itself. src/render/blendedRays.ts is
 // its twin on the CPU, where the tests prove it and which says why each piece is as it is; this holds the same in TSL.
 // The rigid read beside it, src/render/body/posedRead.ts, still reads every shadow, and its joints' boxes, grown by how
-// far the blend carries each joint's flesh, bound the stretch of a ray the blended read looks along
+// far the blend carries each joint's flesh, bound the stretch of a ray the blended read looks along. The cuts are the
+// rigid read's: those placed in the scan's pose cut the box it leaves, and each placed in another is tested by its
+// joints' planes, summed by the shares the eight cells about a point read give its joints, as the gather sums their
+// matrices
 
 // What a step of a ray finds: whether any side's flesh is there, the point of the scan read, the inverse of the
 // blend's slope there, row by row, which takes a point or the ray from the posed scene into the scan; the joints' turns
@@ -116,9 +119,20 @@ export interface BlendedRead {
   posedNormal(turn: BlendClaim['turn'], normal: Node<'vec3'>): Node<'vec3'>
   // A direction of the posed scene taken into the scan, as the rows carry the ray
   restDirection(rows: BlendClaim['rows'], direction: Node<'vec3'>): Node<'vec3'>
-  // How far a point of the scan lies inside the cuts that are open, in millimetres, a very great distance while none
-  // is, and the way out of the body through the nearest one's plane, in the scan
-  cutField(rest: Node<'vec3'>): { distance: Node<'float'>; outward: Node<'vec3'> }
+  // How far a point of the scan lies inside the cuts placed in the scan's pose that are open, in millimetres, the least
+  // over them, a very great distance while none is, and the way out of the body through the nearest one's face of the
+  // box they leave: up through Axial's, forward through Coronal's and to the right through Sagittal's
+  boxField(rest: Node<'vec3'>): { distance: Node<'float'>; outward: Node<'vec3'> }
+  // How far a frame's point read lies inside the cuts placed in a pose other than the scan's, in millimetres, the least
+  // over them, and which that is, in cutPlanes' order: by each cut's planes summed by the shares the eight rig cells
+  // about the point give its side's joints, as heldCutsNear in blendedRays.ts sums them, which is where the cut's pose
+  // carries the point. A very great distance, and -1, while no cut is placed in another pose or where the frame found
+  // nothing. Made apart from the gather, after the read, since the planes' sums the gather carried through its loops
+  // made a frame of the volume and of the raytrace twice as slow on the GPU this was measured on, cut or not
+  bentNear(frame: Pick<BlendClaim, 'found' | 'read' | 'side'>): { distance: Node<'float'>; cut: Node<'int'> }
+  // The way out of the body through a cut placed in another pose about a frame's point read: against its planes'
+  // normal as they're summed there
+  bentOutward(frame: Pick<BlendClaim, 'found' | 'read' | 'side'>, cut: Node<'int'>): Node<'vec3'>
   // The side's measure of the wall at a point of the scan near a claim, from the claim's measure and slope
   measureNear(claim: Pick<BlendClaim, 'read' | 'measure' | 'slope'>, rest: Node<'vec3'>): Node<'float'>
   // The way out of a side's flesh through its parted wall at a point of the scan: against the slope of the wall's
@@ -138,7 +152,7 @@ const noCode = noOwnerChain
 const wallMiddle = 128
 const bodyShare = 128 / 255
 // A distance, in millimetres, farther than any point of a body lies from anything, for a cut that isn't open
-const farFromCuts = 1e6
+export const farFromCuts = 1e6
 
 // Each rig file's lattice sources, found once for the file and the level they're placed in, whose coverage tells the
 // body from the air
@@ -177,9 +191,9 @@ export function createBlendedRead(): BlendedRead {
   const latticeSpacing = uniform(new Vector3(1, 1, 1))
   const boundsMin = uniform(new Vector3())
   const boundsMax = uniform(new Vector3())
-  const cutMin = uniform(new Vector3())
-  const cutMax = uniform(new Vector3())
-  const openCuts = uniform(new Vector3())
+  // The cuts as the rigid read tests them, which the stage's planes and the box set for both
+  const { cutMin, cutMax, openCuts, bentCuts, cutPlanes } = rigid
+  const isBent = (cut: number) => bentCuts.shiftRight(cut).bitAnd(1).equal(1)
 
   const lastLattice = new Vector3(latticeSize[0] - 1, latticeSize[1] - 1, latticeSize[2] - 1)
   const lattice2 = createLattice()
@@ -209,6 +223,44 @@ export function createBlendedRead(): BlendedRead {
   // A vector held to a length
   const held = (v: Node<'vec3'>, longest: Node<'float'>) => v.mul(min(float(1), longest.div(max(length(v), 1e-9))))
   const carriedBy = (rows: BlendClaim['rows'], v: Node<'vec3'>) => vec3(dot(rows[0], v), dot(rows[1], v), dot(rows[2], v))
+  // A joint's plane of a cut
+  const planeOf = (joint: Node<'int'>, cut: number) => cutPlanes.element(joint.add(cut * jointNames.length))
+  // The shares the eight rig cells about a point of the scan give a side's joints, as heldCutsNear in blendedRays.ts
+  // takes them, each handed on with its joint as it's met; and their sum, the cells' nearness that has flesh
+  const sharesAbout = (rest: Node<'vec3'>, side: Node<'int'>, each: (joint: Node<'int'>, portion: Node<'float'>) => void) => {
+    const total = float(0).toVar()
+    const g = toCell.mul(vec4(rest, 1)).xyz.sub(0.5).toVar()
+    const base = floor(g).toVar()
+    const f = g.sub(base).toVar()
+    const baseCell = ivec3(base).toVar()
+    Loop(8, ({ i: corner }) => {
+      const offset = ivec3(corner.bitAnd(1), corner.shiftRight(1).bitAnd(1), corner.shiftRight(2).bitAnd(1)).toVar()
+      const cell = baseCell.add(offset).toVar()
+      If(inGrid(cell), () => {
+        const bytes = bytesOf(own.load(cell)).toVar()
+        const chain = bytes.x.shiftRight(5).toVar()
+        If(chain.notEqual(noCode), () => {
+          const w = mix(vec3(1).sub(f), f, vec3(offset)).toVar()
+          const near = w.x.mul(w.y).mul(w.z).toVar()
+          // The cell's skinning, the side's: its own, or across a wall from the side, the side's flesh beside it
+          const skin = ivec3(bytes.x.bitAnd(31), bytes.y.bitAnd(31), bytes.z).toVar()
+          If(chain.notEqual(side).and(bytes.y.shiftRight(5).equal(side)), () => {
+            skin.assign(bytesOf(across.load(cell)).xyz)
+          })
+          const part = float(skin.z).div(255).toVar()
+          total.addAssign(near)
+          Loop(2, ({ i: entry }) => {
+            const joint = select(entry.equal(0), skin.x, skin.y).toVar()
+            const portion = near.mul(select(entry.equal(0), part, part.oneMinus())).toVar()
+            If(portion.greaterThan(0), () => {
+              each(joint, portion)
+            })
+          })
+        })
+      })
+    })
+    return total
+  }
 
   return {
     rigid,
@@ -643,7 +695,8 @@ export function createBlendedRead(): BlendedRead {
         },
         step(point) {
           // Where no joint has moved, as at the scan's pose, every point is where the scan holds it, and is read there,
-          // as Motion none reads it, beyond the rig's reach too
+          // as Motion none reads it, beyond the rig's reach too, unless a cut is placed in another pose, whose test
+          // needs the shares
           If(everyStill, () => {
             claimFound.assign(true)
             claimRead.assign(point)
@@ -754,7 +807,7 @@ export function createBlendedRead(): BlendedRead {
       return carried.div(max(length(carried), 1e-6))
     },
     restDirection: (rows, direction) => carriedBy(rows, direction),
-    cutField(rest) {
+    boxField(rest) {
       // Sagittal keeps x at or above its plane, the box's least x; Axial and Coronal keep y and z at or below theirs
       const inside = mix(vec3(farFromCuts), vec3(rest.x.sub(cutMin.x), cutMax.y.sub(rest.y), cutMax.z.sub(rest.z)), openCuts).toVar()
       const distance = min(min(inside.x, inside.y), inside.z)
@@ -765,6 +818,41 @@ export function createBlendedRead(): BlendedRead {
         outward.assign(vec3(0, 1, 0))
       })
       return { distance, outward }
+    },
+    bentNear(frame) {
+      const distance = float(farFromCuts).toVar()
+      const cut = int(-1).toVar()
+      If(bentCuts.notEqual(0).and(frame.found), () => {
+        const at = vec4(frame.read, 1).toVar()
+        // Each cut's distance by each joint's plane, summed by the joints' shares
+        const sums = vec3(0).toVar()
+        const total = sharesAbout(frame.read, frame.side, (joint, portion) => {
+          sums.addAssign(vec3(dot(planeOf(joint, 0), at), dot(planeOf(joint, 1), at), dot(planeOf(joint, 2), at)).mul(portion))
+        })
+        If(total.greaterThan(0), () => {
+          const inside = sums.div(total).toVar()
+          // Sagittal first, then Axial, as the box's ties go
+          for (const each of [2, 0, 1]) {
+            const value = inside[(['x', 'y', 'z'] as const)[each]]
+            If(isBent(each).and(value.lessThan(distance)), () => {
+              distance.assign(value)
+              cut.assign(each)
+            })
+          }
+        })
+      })
+      return { distance, cut }
+    },
+    bentOutward(frame, cut) {
+      const outward = vec3(0, 0, 1).toVar()
+      If(cut.greaterThanEqual(0).and(frame.found), () => {
+        const normal = vec3(0).toVar()
+        sharesAbout(frame.read, frame.side, (joint, portion) => {
+          normal.addAssign(cutPlanes.element(joint.add(cut.mul(jointNames.length))).xyz.mul(portion))
+        })
+        outward.assign(normal.negate().div(max(length(normal), 1e-6)))
+      })
+      return outward
     },
     measureNear: (claim, rest) => claim.measure.add(dot(claim.slope, rest.sub(claim.read))),
     wallOutward(rest, side) {
@@ -859,28 +947,26 @@ export function createBlendedRead(): BlendedRead {
     },
     setCuts(box) {
       rigid.setCuts(box)
-      cutMin.value.fromArray(box.min)
-      cutMax.value.fromArray(box.max)
-      const half = bound?.body.bounds.half
-      if (half) openCuts.value.set(box.min[0] > -half[0] ? 1 : 0, box.max[1] < half[1] ? 1 : 0, box.max[2] < half[2] ? 1 : 0)
     },
     pose() {
       if (!bound) return false
-      const changed = rigid.pose()
-      if (!changed && settledTurns >= 0) return false
-      blendPoseNow = blendPose(rigid.skinning, blendPoseNow)
-      bakeLattice(lattice2, frames, rigid.frames, bound.sources, blendPoseNow, bound.cellStep)
-      packLattice(lattice2, bound.file.size, latticeData)
-      latticeTexture.needsUpdate = true
-      rigid.setBlendedBoxes(frames.boxes)
-      still.value = blendPoseNow.still
-      everyStill.value = blendPoseNow.still === (1 << jointNames.length) - 1
-      latticeMin.value.fromArray(lattice2.min)
-      latticeSpacing.value.fromArray(lattice2.spacing)
-      boundsMin.value.fromArray(frames.bounds.min)
-      boundsMax.value.fromArray(frames.bounds.max)
-      settledTurns = bound.body.posed?.turns ?? 0
-      return true
+      const changed = rigid.pose() || settledTurns < 0
+      if (changed) {
+        blendPoseNow = blendPose(rigid.skinning, blendPoseNow)
+        bakeLattice(lattice2, frames, rigid.frames, bound.sources, blendPoseNow, bound.cellStep)
+        packLattice(lattice2, bound.file.size, latticeData)
+        latticeTexture.needsUpdate = true
+        rigid.setBlendedBoxes(frames.boxes)
+        still.value = blendPoseNow.still
+        latticeMin.value.fromArray(lattice2.min)
+        latticeSpacing.value.fromArray(lattice2.spacing)
+        boundsMin.value.fromArray(frames.bounds.min)
+        boundsMax.value.fromArray(frames.bounds.max)
+        settledTurns = bound.body.posed?.turns ?? 0
+      }
+      // The cuts' planes may change while the bones don't, as the rigid read takes them
+      everyStill.value = blendPoseNow.still === (1 << jointNames.length) - 1 && bentCuts.value === 0
+      return changed
     },
     dispose() {
       unbind()

@@ -4,7 +4,8 @@ import type { Placement } from '../rig/pose.ts'
 import { noChain, wallSlope, type RigFile } from '../rig/rigFile.ts'
 import { mostJoints } from '../rig/sampling.ts'
 import type { Triple } from '../volume/format.ts'
-import { jointCount, type Box, type JointFrames } from './posedRays.ts'
+import { planeStride } from '../rig/cutPose.ts'
+import { cutCount, jointCount, type Box, type CutTest, type HeldPlanes, type JointFrames } from './posedRays.ts'
 import { bisectionSteps, bodyStride, leastTexel, looksPerVoxel, sceneToCell, skinLook, skinStanding, slab, wholeTexel } from './rays.ts'
 
 // The blended read on the CPU: how the per-pixel styles read a posed body whose flesh bends with the bones about it,
@@ -23,8 +24,11 @@ import { bisectionSteps, bodyStride, leastTexel, looksPerVoxel, sceneToCell, ski
 // side's is found afresh; and flesh of another chain with no wall between is read as that chain's own. Where the blend
 // folds the flesh over itself, as about a shoulder with the arm raised, the steps go on through the fold to the flesh
 // beyond. Where two answers are flesh at one place, the one where the body's coverage is the greater is read, as the
-// rigid read decides. src/render/body/blendedRead.ts holds the same in TSL, so that what the tests prove
-// here is what the shaders do
+// rigid read decides. A cut placed in a pose other than the scan's is tested by its joints' planes, summed by the shares
+// the eight cells about a point read give its side's joints, as the gather sums their matrices: so a point read is
+// inside the cut by as much as the cut's pose carries it inside the cut's plane, for every point of the scan,
+// whichever joints it follows. src/render/body/blendedRead.ts holds the same in TSL, so that what the tests prove here
+// is what the shaders do
 
 // The most joints a gather sums before it keeps the greatest: the male's cubes of eight cells name at most seven
 export const gatherSlots = 8
@@ -102,12 +106,17 @@ export function cellMappings(file: RigFile, placement: Placement) {
 
 // The pose as the read takes it: each joint's skinning matrix, from the scan to the pose, and its inverse, their
 // sixteen numbers in three's column-major order, and the joints whose matrix leaves every point where it is, bit n for
-// joint n
+// joint n; and the cuts placed in a pose other than the scan's with each joint's plane of each, where there are any
 export interface BlendPose {
   matrices: Float64Array
   inverses: Float64Array
   still: number
+  held?: HeldPlanes | null
 }
+
+// Whether no joint has moved, so that every point is read where it lies, as Motion none reads it: unless a cut is
+// placed in another pose, whose test needs the shares each point is carried by
+export const movesNothing = (pose: BlendPose) => pose.still === (1 << jointCount) - 1 && !pose.held?.bent
 
 const inverted = new Matrix4()
 
@@ -867,7 +876,7 @@ export function readStep(
 ): boolean {
   const { track } = ray
   // Where no joint has moved, as at the scan's pose, every point is where the scan holds it, and is read there
-  if (pose.still === (1 << jointCount) - 1) {
+  if (movesNothing(pose)) {
     track.valid = false
     out.valid = true
     out.read.copy(posed)
@@ -956,16 +965,107 @@ export function readStep(
 // The coverage from which a point is the body's, as the skin's isolevel, at which a step's answer needs no other
 const bodyShare = 128 / 255
 
+// Each cut's planes summed about a point of the scan, as the shaders sum them apart from the gather, after a step's
+// read: the eight rig cells about it give its side's joints their shares, the side's skinning across a wall as the
+// gather takes it, and each joint's plane of each cut counts by its share, cut after cut, four numbers each, into out.
+// Every joint met counts, and not only the four greatest a gather keeps where more are met, which about one cube in
+// two thousand is. Summed in the gather, through its loops, they made a frame of the volume and of the raytrace twice
+// as slow on the GPU this was measured on, cut or not. False, and out nothing, where no cell about the point has flesh
+export function heldCutsNear(cells: BlendCells, held: HeldPlanes, rest: Vector3, side: number, out: Float64Array): boolean {
+  out.fill(0)
+  const [nx, ny, nz] = cells.size
+  const { own, across } = cells
+  cell.copy(rest).applyMatrix4(cells.toCell)
+  const gx = cell.x - 0.5
+  const gy = cell.y - 0.5
+  const gz = cell.z - 0.5
+  const bx = Math.floor(gx)
+  const by = Math.floor(gy)
+  const bz = Math.floor(gz)
+  let total = 0
+  for (let corner = 0; corner < 8; corner++) {
+    const ox = corner & 1
+    const oy = (corner >> 1) & 1
+    const oz = (corner >> 2) & 1
+    const i = bx + ox
+    const j = by + oy
+    const k = bz + oz
+    if (i < 0 || j < 0 || k < 0 || i >= nx || j >= ny || k >= nz) continue
+    const n = i + nx * (j + ny * k)
+    const first = own[n * 4]
+    const second = own[n * 4 + 1]
+    const chain = first >> 5
+    if (chain === noCode) continue
+    const near = (ox ? gx - bx : 1 - (gx - bx)) * (oy ? gy - by : 1 - (gy - by)) * (oz ? gz - bz : 1 - (gz - bz))
+    let jointA = first & 31
+    let jointB = second & 31
+    let weight = own[n * 4 + 2]
+    if (chain !== side && second >> 5 === side) {
+      jointA = across[n * 4]
+      jointB = across[n * 4 + 1]
+      weight = across[n * 4 + 2]
+    }
+    const share = weight / 255
+    total += near
+    for (let entry = 0; entry < 2; entry++) {
+      const portion = near * (entry === 0 ? share : 1 - share)
+      if (portion <= 0) continue
+      const joint = entry === 0 ? jointA : jointB
+      for (let c = 0; c < cutCount; c++) {
+        const from = (c * jointCount + joint) * planeStride
+        for (let q = 0; q < planeStride; q++) out[c * planeStride + q] += portion * held.planes[from + q]
+      }
+    }
+  }
+  if (total <= 0) return false
+  for (let q = 0; q < out.length; q++) out[q] /= total
+  return true
+}
+
+// A distance, in millimetres, farther than any point of a body lies from anything, for a cut that isn't open
+const farFromCuts = 1e6
+// Each cut's axis in the box, in cutPlanes' order: Axial runs across y, Coronal across z and Sagittal across x
+const cutAxes = [1, 2, 0] as const
+const cutInside = [0, 0, 0]
+
+// How far a point of the scan near an answer lies inside the cuts that are open, in millimetres, the least over them,
+// a very great distance while none is, and the way out of the body through the nearest, in the scan, into outward. A
+// cut placed in the scan's pose is measured from its face of the box the test leaves, and leads out along its axis:
+// to the right through Sagittal's, up through Axial's and forward through Coronal's. One placed in another pose is
+// measured by its planes as heldCutsNear sums them about the point read, and leads out against that plane's normal.
+// Ties go to Sagittal, then Axial
+export function cutField(cuts: ArrayLike<number>, test: CutTest, rest: Vector3, outward: Vector3): number {
+  cutInside[0] = test.open[0] ? rest.x - test.min[0] : farFromCuts
+  cutInside[1] = test.open[1] ? test.max[1] - rest.y : farFromCuts
+  cutInside[2] = test.open[2] ? test.max[2] - rest.z : farFromCuts
+  for (let cut = 0; cut < cutCount; cut++) {
+    if (!((test.bent >> cut) & 1)) continue
+    const p = cut * planeStride
+    cutInside[cutAxes[cut]] = cuts[p] * rest.x + cuts[p + 1] * rest.y + cuts[p + 2] * rest.z + cuts[p + 3]
+  }
+  const [x, y, z] = cutInside
+  const axis = x <= y && x <= z ? 0 : y <= z ? 1 : 2
+  const cut = cutAxes.indexOf(axis)
+  if ((test.bent >> cut) & 1) {
+    const p = cut * planeStride
+    outward.set(-cuts[p], -cuts[p + 1], -cuts[p + 2])
+    const length = outward.length()
+    if (length > 1e-6) outward.divideScalar(length)
+  } else outward.set(axis === 0 ? -1 : 0, axis === 1 ? 1 : 0, axis === 2 ? 1 : 0)
+  return Math.min(x, y, z)
+}
+
 const jointOrigin = new Vector3()
 const jointDirection = new Vector3()
 
 // The stretch of a ray a blended read may find flesh on: from where it first crosses any joint's blended box, taken
 // into the joint's frame, to where it last leaves one, as jointMask in posedRays.ts finds it for the rigid boxes; from
 // above to below where it crosses none. The cuts act on the scan, where these boxes aren't, so they take no part. Where
-// no joint has moved it's the whole ray, since every point is read where it lies, as Motion none reads it, and some of
-// the body's coverage lies beyond every joint's box, where the rig's reach ends
+// no joint has moved, and no cut is placed in another pose, it's the whole ray, since every point is read where it
+// lies, as Motion none reads it, and some of the body's coverage lies beyond every joint's box, where the rig's reach
+// ends
 export function blendedStretch(rigid: JointFrames, frames: BlendFrames, pose: BlendPose, origin: Vector3, direction: Vector3, tEnter: number, tExit: number) {
-  if (pose.still === (1 << jointCount) - 1) return { from: tEnter, to: tExit }
+  if (movesNothing(pose)) return { from: tEnter, to: tExit }
   let from = Infinity
   let to = -Infinity
   for (let joint = 0; joint < jointCount; joint++) {

@@ -15,7 +15,9 @@ import {
   createBlendFrames,
   createGathered,
   createLattice,
+  cutField,
   gather,
+  heldCutsNear,
   latticeCell,
   latticeCount,
   latticeSize,
@@ -28,13 +30,16 @@ import {
   wallCoverage,
   wallRise,
   warmGathers,
+  type Answer,
   type BlendPose,
   type Gathered,
   type Lattice,
   type SkinHit,
 } from '../src/render/blendedRays.ts'
-import { createJointFrames, settleFrames, type JointFrames } from '../src/render/posedRays.ts'
+import { cutBox, cutPlanes } from '../src/render/cuts.ts'
+import { createJointFrames, cutTest, settleFrames, type HeldPlanes, type JointFrames } from '../src/render/posedRays.ts'
 import { cameraRay, sceneToTexture, slab } from '../src/render/rays.ts'
+import { jointPlaneCount, jointPlanes, planeStride } from '../src/rig/cutPose.ts'
 import { skinPoint, unskinPoint } from '../src/rig/inverse.ts'
 import { jointCellBoxes, jointSceneBoxes } from '../src/rig/owners.ts'
 import { bindSkeleton, scanPose, skinningMatrices, sourceOfScene, type Placement, type Pose } from '../src/rig/pose.ts'
@@ -642,3 +647,109 @@ void test("the lattice's texels name each seed's cell, and nothing where it has 
   const second = pose.lattice.second[index] - 1
   if (second >= 0) assert.notEqual(file.cells.chain[second], file.cells.chain[pose.lattice.first[index] - 1])
 })
+
+// The cuts as the panel sets them, each open: Axial placed standing and Coronal with a knee up, tested by their
+// joints' planes, and Sagittal placed as the body was scanned, tested by the box the cuts leave
+const placedCuts = { axial: 0.27, coronal: 0.55, sagittal: 0.4 }
+const placedPlanes = cutPlanes(bounds.half, placedCuts)
+const placedTest = cutTest(cutBox(bounds.half, placedCuts), bounds.half, [true, true, false])
+const libraryPose = (name: string): Pose => {
+  const json: unknown = JSON.parse(readFileSync(new URL(`../public/motion/${name}.json`, import.meta.url), 'utf8'))
+  return { rotations: rotationsOfAngles(readAnglePose(json, name)), root: bound.offsets.hips.clone() }
+}
+const placedIn = [libraryPose('standing'), libraryPose('knee-up'), null].map((pose) => {
+  if (!pose) return null
+  const byName = skinningMatrices(bound, pose)
+  return jointNames.map((name) => byName[name])
+})
+const heldPlanes = new Float32Array(jointPlaneCount * 3)
+placedPlanes.forEach((plane, cut) => jointPlanes(plane, placedIn[cut], heldPlanes, cut * jointPlaneCount))
+const placedHeld: HeldPlanes = { planes: heldPlanes, bent: placedTest.bent }
+const planeAt = (cut: number, point: Vector3) => {
+  const { normal, constant } = placedPlanes[cut]
+  return normal[0] * point.x + normal[1] * point.y + normal[2] * point.z + constant
+}
+
+// The planes summed about an answer's point read, as the shaders sum them after the step's read, against the reference:
+// the point read carried by its side's skinning into each held cut's pose, measured against the cut's plane there; and
+// its field, the least over the open cuts, against the least of those and Sagittal's distance from its face of the box.
+// The worst differences so far, in millimetres. Where the blend moves nothing the point read is the posed point, within
+// the tolerance of the point gathered, and may lie just past the side's reach, where there is neither
+const cuts = new Float64Array(3 * planeStride)
+function checkCuts(answer: Answer, worst: { plane: number; field: number; offReach: number }) {
+  const skinning = sided(answer.read, answer.side)
+  const found = heldCutsNear(cells, placedHeld, answer.read, answer.side, cuts)
+  if (!skinning || !found) {
+    assert.ok(answer.still, 'a point read where the blend moves something has no skinning')
+    worst.offReach++
+    return
+  }
+  const reference = placedIn.map((matrices, cut) => (matrices ? planeAt(cut, skinPoint(matrices, skinning, answer.read)) : answer.read.x - placedTest.min[0]))
+  for (let cut = 0; cut < 2; cut++) {
+    const p = cut * planeStride
+    const twin = cuts[p] * answer.read.x + cuts[p + 1] * answer.read.y + cuts[p + 2] * answer.read.z + cuts[p + 3]
+    worst.plane = Math.max(worst.plane, Math.abs(twin - reference[cut]))
+    assert.ok(Math.abs(twin - reference[cut]) <= 0.5, `cut ${cut}: ${twin} against ${reference[cut]}`)
+  }
+  const outward = new Vector3()
+  const field = cutField(cuts, placedTest, answer.read, outward)
+  const least = Math.min(...reference)
+  worst.field = Math.max(worst.field, Math.abs(field - least))
+  assert.ok(Math.abs(field - least) <= 0.5, `field ${field} against ${least}`)
+  assert.ok(Math.abs(outward.length() - 1) < 1e-9)
+  // A held cut's way out is against its summed plane's normal, and the box's along its axis
+  const nearest = reference.indexOf(least)
+  if (nearest < 2 && Math.abs(field - least) < 1e-3 && reference.every((value, cut) => cut === nearest || value - least > 1e-3)) {
+    const p = nearest * planeStride
+    assert.ok(outward.dot(new Vector3(cuts[p], cuts[p + 1], cuts[p + 2])) < 0)
+  }
+}
+
+for (const drawn of ['scan', 'bent', 'arms-out', 'knee-up']) {
+  void test(`cuts placed in other poses, drawn ${drawn}, sum their planes by the shares each point read is carried by, as the cut's pose carries it`, (t) => {
+    const posing = posingOf(drawn === 'scan' ? scanPose(bound) : drawn === 'bent' ? bentPose() : libraryPose(drawn))
+    posing.blend.held = placedHeld
+    const worst = { plane: 0, field: 0, offReach: 0 }
+    let answers = 0
+    // The three cameras' rays to every third sampled cell, posed by its chain's skinning
+    for (const [n, { rest, side }] of sampledCells().entries()) {
+      if (n % 3 !== 0) continue
+      const skinning = sided(rest, side)
+      if (!skinning) continue
+      const { found, answer } = readThrough(posing, cameras[n % cameras.length], skinPoint(posing.matrices, skinning, rest))
+      if (!found) continue
+      // Drawn as scanned, a point is still read where it lies
+      if (drawn === 'scan') assert.ok(answer.read.distanceTo(rest) < 1e-9)
+      checkCuts(answer, worst)
+      answers++
+    }
+    // And the close view's rays, every thirty-second pixel each way, each step's answer
+    const camera = new PerspectiveCamera(50, 1280 / 713, 1, 20000)
+    const [round, up] = [(20 * Math.PI) / 180, (10 * Math.PI) / 180]
+    camera.position.set(900 * Math.cos(up) * Math.sin(round), 550 + 900 * Math.sin(up), 900 * Math.cos(up) * Math.cos(round))
+    camera.lookAt(0, 550, 0)
+    camera.updateMatrixWorld()
+    const answer = createAnswer()
+    let close = 0
+    for (let py = 0; py < 713; py += 32) {
+      for (let px = 0; px < 925; px += 32) {
+        const ray = cameraRay([((px + 0.5) / 1280) * 2 - 1, 1 - ((py + 0.5) / 713) * 2], camera.projectionMatrixInverse, camera.matrixWorld)
+        const { tEnter, tExit } = slab(ray.origin, ray.direction, posing.frames.bounds.min, posing.frames.bounds.max)
+        if (tExit < tEnter) continue
+        const stretch = blendedStretch(posing.rigid, posing.frames, posing.blend, ray.origin, ray.direction, Math.max(tEnter, 0), tExit)
+        const blended = createBlendedRay()
+        for (let distance = stretch.from; distance <= stretch.to; distance += stepMm) {
+          const q = ray.origin.clone().addScaledVector(ray.direction, distance)
+          if (!readStep(cells, posing.blend, posing.lattice, blended, q, coverageAt, answer)) continue
+          checkCuts(answer, worst)
+          close++
+        }
+      }
+    }
+    t.diagnostic(
+      `${answers} cells read through the three cameras and ${close} steps of the close view; planes within ${worst.plane.toExponential(2)} mm, ` +
+        `field within ${worst.field.toExponential(2)} mm; read just past the side's reach ${worst.offReach}`,
+    )
+    assert.ok(answers > 4000 && close > 1000, `${answers} cells and ${close} steps`)
+  })
+}

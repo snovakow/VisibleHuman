@@ -32,7 +32,7 @@ import { wallMiddle } from '../../../rig/rigFile.ts'
 import { wallRise } from '../../blendedRays.ts'
 import { boneDensity } from '../../../volume/density.ts'
 import { bodyCoverage, type Triple } from '../../../volume/format.ts'
-import type { BlendClaim, BlendedRead } from '../../body/blendedRead.ts'
+import { farFromCuts, type BlendClaim, type BlendedRead } from '../../body/blendedRead.ts'
 import type { PosedRead } from '../../body/posedRead.ts'
 import type { BodySampler } from '../../body/sampler.ts'
 import type { CutBox } from '../../cuts.ts'
@@ -73,17 +73,22 @@ import { hitDepth, rayQuad } from '../rayQuad.ts'
 // Blended, through the blended read (src/render/body/blendedRead.ts), a step reads the scan where the blend of the
 // joints about it carries it onto the step's point, so flesh bends with the bones. The skin there is the lesser of the
 // coverage and its side's measure of the wall as a coverage where it has parted, so a face the pose bares is as smooth
-// as the skin, and the cuts are a third field, how far the point lies inside them in the scan, crossed and halved as
-// the skin and the bone are. The reads about a crossing are made in the scan along the ray as the blend's slope at the
-// step inside the surface takes it there, and the surface's normal, the cut face's among them, is carried back out by
-// the joints' turns there, summed by their shares, as the surface style's skinned normals are. Where the read finds
-// nothing for a step inside the body, as it does here and there about a fold, the way out that makes is held until a
-// step finds something, and counts only by the air found between it and the flesh beyond. The shadows still go
-// through the rigid read, from where the blended read finds each surface
+// as the skin, and the cuts are a third field, how far the point lies inside them, crossed and halved as the skin and
+// the bone are: inside the box for a cut placed as the body was scanned, and for one placed in another pose, inside
+// the joints' planes of it summed by the shares about the point each step read, which is where that pose carries it,
+// and between two steps as far inside as the ray's way from one to the other takes it. The reads about a crossing are
+// made in the scan along the ray as the blend's slope at the step inside the surface takes it there, and the
+// surface's normal, the cut face's among them, is carried back out by the joints' turns there, summed by their shares,
+// as the surface style's skinned normals are. Where the read finds nothing for a step inside the body, as it does here
+// and there about a fold, the way out that makes is held until a step finds something, and counts only by the air
+// found between it and the flesh beyond. The shadows still go through the rigid read, from where the blended read
+// finds each surface
 //
-// A rigid trace is made twice: once testing the cuts by the box alone, and once testing those placed in another pose
-// by the joints' planes too, which a style draws by only while such a cut is open, so a frame with no such cut is
-// drawn by the box's trace alone
+// A posed trace is made twice, rigid or blended: once testing the cuts by the box alone, and once testing those placed
+// in another pose by the joints' planes too, which a style draws by only while such a cut is open. On the GPU this was
+// measured on, the least of the planes' test made every frame of the blended trace half as slow again, a cut open or
+// not, so a frame with no such cut is drawn by the box's trace alone. Under WebGPU there, Metal refused every form of
+// the blended trace with the planes that was tried, and the page goes on in WebGL 2
 
 // The skin lies where the coverage crosses the body decision, where the surface style meshes it too
 const skinIso = bodyCoverage / 255
@@ -614,6 +619,8 @@ export function raytrace(sampler: BodySampler, cue: DepthCue, posed?: PosedRead,
         slope: vec3(0).toVar(),
         still: bool(false).toVar(),
       }
+      // How far the last step's point read lay inside the cuts placed in another pose, in millimetres
+      const bentLast = byPlanes ? float(farFromCuts).toVar() : null
       // One frame or the other, by a condition
       const pick = (which: Node<'bool'>, a: Frame, b: Frame): Frame => ({
         found: select(which, a.found, b.found),
@@ -649,14 +656,20 @@ export function raytrace(sampler: BodySampler, cue: DepthCue, posed?: PosedRead,
           wall,
         }
       }
-      // How far a point of the scan lies inside the cuts, in voxels, which the skin and the bone are cut by
-      const cutAt = (rest: Node<'vec3'>) => blended.cutField(rest).distance.div(voxelDepth)
+      // How far a point along the ray lies inside the cuts placed in another pose, in millimetres, by the step it's in
+      type Bent = (distance: Node<'float'>) => Node<'float'>
+      // How far a point of the scan near a step lies inside the cuts, in voxels, which the skin and the bone are cut by:
+      // the box's, and the step's for a cut placed in another pose
+      const cutAt = (bent: Bent | null, rest: Node<'vec3'>, distance: Node<'float'>) => {
+        const boxed = blended.boxField(rest).distance
+        return (bent ? min(boxed, bent(distance)) : boxed).div(voxelDepth)
+      }
       // A field along the ray as a frame takes the ray into the scan, cut where asked
-      const alongFrame = (bone: boolean, frame: Frame, cut: boolean) => (distance: Node<'float'>) => {
+      const alongFrame = (bone: boolean, frame: Frame, cut: boolean, bent: Bent | null = null) => (distance: Node<'float'>) => {
         const rest = restOf(frame, at(distance)).toVar()
         const tissue = tissueAt(frame, rest)
         const field = bone ? tissue.bone : tissue.skin
-        return cut ? min(field, cutAt(rest)) : field
+        return cut ? min(field, cutAt(bent, rest, distance)) : field
       }
       // The way out of the skin or the bone at a point of the scan, against the slope of its field smoothed over a voxel,
       // from central differences a voxel apart, as loopedGradient reads the rigid read's
@@ -725,6 +738,24 @@ export function raytrace(sampler: BodySampler, cue: DepthCue, posed?: PosedRead,
           held.turn[2].assign(claim.turn[2])
         })
         const fields = claim.fields
+        // In the trace that tests the planes, the cuts placed in another pose, measured at the point the step read, or
+        // the last step's where this one found nothing: how far it lies inside the nearest, and which that is. Between
+        // the last step's point and this one's a point lies as far inside as the ray's way from one to the other takes
+        // it, as a plane's distance changes evenly along a ray. Measured here, after the read, and only the nearest
+        // kept: the read's loops hold none of it, and each value held through the step is a cost to every frame
+        let planesStep: { frame: Frame; near: ReturnType<BlendedRead['bentNear']>; at: Bent } | null = null
+        if (bentLast) {
+          const stepFrame = pick(nextFrame.found, nextFrame, lastFrame)
+          const near = blended.bentNear(stepFrame)
+          const bentFrom = select(lastFrame.found, bentLast, near.distance).toVar()
+          planesStep = {
+            frame: stepFrame,
+            near,
+            at: (distance) =>
+              select(bentFrom.equal(near.distance), near.distance, mix(bentFrom, near.distance, clamp(distance.sub(t).div(max(tNext.sub(t), 1e-6)), 0, 1))),
+          }
+        }
+        const bentAt = planesStep?.at ?? null
         const skinHere = float(0).sub(skinIso).toVar()
         const boneHere = boneThreshold.negate().toVar()
         const cutHere = float(1).toVar()
@@ -732,7 +763,7 @@ export function raytrace(sampler: BodySampler, cue: DepthCue, posed?: PosedRead,
           const wall = wallCover(nextFrame.measure)
           skinHere.assign(select(nextFrame.parted, min(fields.x, wall), fields.x).sub(skinIso))
           boneHere.assign(select(nextFrame.parted, min(fields.y.sub(boneThreshold), wall.sub(skinIso)), fields.y.sub(boneThreshold)))
-          cutHere.assign(cutAt(nextFrame.read))
+          cutHere.assign(cutAt(bentAt, nextFrame.read, tNext))
         })
         const skinNext = skinInside.toVar()
         const boneNext = boneInside.toVar()
@@ -771,7 +802,7 @@ export function raytrace(sampler: BodySampler, cue: DepthCue, posed?: PosedRead,
             // since it's crossed only into
             const surfaceFrame = pick(skinInside.equal(1), lastFrame, nextFrame)
             If(crossedSkin, () => {
-              tSkin.assign(crossingOf(alongFrame(false, surfaceFrame, true), t, tNext, skinInside))
+              tSkin.assign(crossingOf(alongFrame(false, surfaceFrame, true, bentAt), t, tNext, skinInside))
               // Flesh found again after a way out held: both count by the air this step's own field holds between
               // them, read back from the way in as the look ahead reads on from a crossing. The field is read through
               // the frame picked above, which on a way in is this step's own: read from the step's frame by name, the
@@ -794,7 +825,7 @@ export function raytrace(sampler: BodySampler, cue: DepthCue, posed?: PosedRead,
               })
             })
             If(crossedBone, () => {
-              tBone.assign(crossingOf(alongFrame(true, nextFrame, true), t, tNext, boneInside))
+              tBone.assign(crossingOf(alongFrame(true, nextFrame, true, bentAt), t, tNext, boneInside))
             })
             Loop(2, () => {
               If(done.or(min(tSkin, tBone).greaterThanEqual(beyond)), () => {
@@ -806,7 +837,7 @@ export function raytrace(sampler: BodySampler, cue: DepthCue, posed?: PosedRead,
               const rest = restOf(hitFrame, at(tHit)).toVar()
               const tissue = tissueAt(hitFrame, rest)
               // A crossing the cut decides is on a cut face, which lies flat, matte and whole
-              const cutFace = cutAt(rest).lessThan(select(bone, tissue.bone, tissue.skin)).toVar()
+              const cutFace = cutAt(bentAt, rest, tHit).lessThan(select(bone, tissue.bone, tissue.skin)).toVar()
               const standing = float(1).toVar()
               If(bone.not().and(cutFace.not()), () => {
                 standing.assign(standingAt(tSkin, skinInside.mul(-2).add(1), alongFrame(false, surfaceFrame, false)))
@@ -814,7 +845,14 @@ export function raytrace(sampler: BodySampler, cue: DepthCue, posed?: PosedRead,
               // The way out in the scan: the cut's, the wall's where a parted wall is the skin there, or the field's
               const restOutward = vec3(0).toVar()
               If(cutFace, () => {
-                restOutward.assign(blended.cutField(rest).outward)
+                const boxed = blended.boxField(rest)
+                restOutward.assign(boxed.outward)
+                if (planesStep) {
+                  const { frame, near, at: bentAlong } = planesStep
+                  If(bentAlong(tHit).lessThan(boxed.distance), () => {
+                    restOutward.assign(blended.bentOutward(frame, near.cut))
+                  })
+                }
               })
                 .ElseIf(bone.not().and(hitFrame.parted).and(tissue.wall.lessThan(tissue.coverage)), () => {
                   restOutward.assign(blended.wallOutward(rest, hitFrame.side))
@@ -859,6 +897,7 @@ export function raytrace(sampler: BodySampler, cue: DepthCue, posed?: PosedRead,
         lastFrame.measure.assign(nextFrame.measure)
         lastFrame.slope.assign(nextFrame.slope)
         lastFrame.still.assign(nextFrame.still)
+        if (bentLast && planesStep) bentLast.assign(planesStep.near.distance)
         first.assign(false)
       })
       // A way out still held where the ray ends was one
@@ -984,7 +1023,7 @@ export function raytrace(sampler: BodySampler, cue: DepthCue, posed?: PosedRead,
       planesDepth ??= traceOf(true)
       return planesDepth
     },
-    planesOpen: () => (posed?.bentCuts.value ?? 0) !== 0,
+    planesOpen: () => (shadowRead?.bentCuts.value ?? 0) !== 0,
     trace,
     layers,
     shadows,

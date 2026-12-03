@@ -79,9 +79,14 @@ export interface PosedRead {
   // where the cut is placed in the scan's pose, and, where the planes are asked for, against the joint's plane's normal
   // where it's placed in another. A very great distance while no cut is open
   nearestCut(joint: Node<'int'>, rest: Node<'vec3'>, byPlanes?: boolean): { distance: Node<'float'>; outward: Node<'vec3'> }
-  // The open cuts placed in a pose other than the scan's, bit c for cut c, which a style draws by the shader that tests
-  // their planes while any is
+  // The cuts as the blended read tests them too: the box the cuts placed in the scan's pose leave, and which of its
+  // faces are cuts, Sagittal's x, Axial's y and Coronal's z; the cuts placed in another pose, bit c for cut c in
+  // cutPlanes' order; and each joint's plane of each cut, cut after cut
+  readonly cutMin: UniformNode<'vec3'>
+  readonly cutMax: UniformNode<'vec3'>
+  readonly openCuts: UniformNode<'vec3'>
   readonly bentCuts: UniformNode<'int'>
+  readonly cutPlanes: UniformArrayNode<'vec4'>
   // The posed bounds as last set, for the steps a ray through them can take; the joints' frames they come from, and each
   // joint's skinning matrix, from the scan to the pose, as last set
   readonly bounds: Box
@@ -360,7 +365,11 @@ export function createPosedRead(): PosedRead {
       })
       return { distance, outward }
     },
+    cutMin,
+    cutMax,
+    openCuts,
     bentCuts,
+    cutPlanes: planes,
     bounds: frames.bounds,
     frames,
     skinning,

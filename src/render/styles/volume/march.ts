@@ -220,7 +220,9 @@ export function volumeMarch(sampler: BodySampler, depthCue: DepthCue, posed?: Po
         const { claim } = blendedRay
         If(t.greaterThanEqual(blendedRay.from), () => {
           blendedRay.step(p)
-          If(claim.found.and(blended.cutField(claim.read).distance.greaterThanEqual(0)), () => {
+          // A cut placed in another pose tests the point by its planes summed about it, after the read
+          const inside = blended.boxField(claim.read).distance
+          If(claim.found.and((byPlanes ? min(inside, blended.bentNear(claim).distance) : inside).greaterThanEqual(0)), () => {
             texel.assign(sampler.texelAt(claim.read))
           })
         })
@@ -321,7 +323,7 @@ export function volumeMarch(sampler: BodySampler, depthCue: DepthCue, posed?: Po
       planesColor ??= marchOf(true)
       return planesColor
     },
-    planesOpen: () => (posed?.bentCuts.value ?? 0) !== 0,
+    planesOpen: () => ((posed ?? blended?.rigid)?.bentCuts.value ?? 0) !== 0,
     mode,
     densitySource,
     opacity,
