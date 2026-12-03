@@ -3,9 +3,11 @@ import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import { gunzipSync } from 'node:zlib'
 import { Euler, Matrix4, Quaternion, Vector3 } from 'three'
-import { cutBox } from '../src/render/cuts.ts'
-import { claimAt, createJointFrames, jointMask, settleFrames, type JointFrames, type OwnerCells } from '../src/render/posedRays.ts'
+import { readAnglePose, rotationsOfAngles } from '../src/motion/angles.ts'
+import { cutBox, cutPlanes, type CutBox } from '../src/render/cuts.ts'
+import { claimAt, createJointFrames, cutTest, heldInside, jointMask, settleFrames, type HeldPlanes, type JointFrames, type OwnerCells } from '../src/render/posedRays.ts'
 import { sceneToCell, sceneToTexture, slab, textureCoordinate } from '../src/render/rays.ts'
+import { jointPlaneCount, jointPlanes } from '../src/rig/cutPose.ts'
 import { jointCellBoxes, jointSceneBoxes, ownerBytes, ownerJoint, ownerOf } from '../src/rig/owners.ts'
 import { bindSkeleton, scanPose, skinningMatrices, type Placement, type Pose } from '../src/rig/pose.ts'
 import { jointNames, scenePoint, type JointName } from '../src/rig/rig.ts'
@@ -73,13 +75,13 @@ function sampledCells() {
 }
 
 // A read of a posed point through the ray to it from a camera: the ray's entry and exit of the posed bounds, its mask,
-// the distance to the point, and what the read finds there
-function readThrough(frames: JointFrames, camera: Vector3, posed: Vector3) {
+// the distance to the point, and what the read finds there; uncut, or cut by a box and the planes of the cuts held
+function readThrough(frames: JointFrames, camera: Vector3, posed: Vector3, cut: CutBox = uncut, held?: HeldPlanes) {
   const direction = posed.clone().sub(camera).normalize()
   const { tEnter, tExit } = slab(camera, direction, frames.bounds.min, frames.bounds.max)
-  const mask = jointMask(frames, camera, direction, Math.max(tEnter, 0), tExit, uncut)
+  const mask = jointMask(frames, camera, direction, Math.max(tEnter, 0), tExit, cut, held)
   const t = posed.distanceTo(camera)
-  return { mask, t, claim: claimAt(frames, cells, mask, t, camera.clone().add(direction.multiplyScalar(t)), coverageAt, uncut) }
+  return { mask, t, claim: claimAt(frames, cells, mask, t, camera.clone().add(direction.multiplyScalar(t)), coverageAt, cut, held) }
 }
 
 void test("at the scan's pose every sampled cell of the body is read as itself, by its owner alone", () => {
@@ -154,6 +156,112 @@ void test("on a bent pose every sampled cell of the body, moved by its owner, is
   // point there: about one cell in twenty on this pose (774 of 16,004 when it was written), which the blend is to mend
   assert.ok(claimedTwice / sampled.length < 0.1, `${claimedTwice} of ${sampled.length} claimed twice`)
 })
+
+// A pose from the library, the root where the scan holds it, as the stage poses the cuts
+function libraryPose(name: string): Pose {
+  const json: unknown = JSON.parse(readFileSync(new URL(`../public/motion/${name}.json`, import.meta.url), 'utf8'))
+  return { rotations: rotationsOfAngles(readAnglePose(json, name)), root: bound.offsets.hips.clone() }
+}
+
+// The cuts as the panel sets them, each open, and their planes in the scene
+const placedCuts = { axial: 0.27, coronal: 0.55, sagittal: 0.4 }
+const placedBox = cutBox(bounds.half, placedCuts)
+const placedPlanes = cutPlanes(bounds.half, placedCuts)
+const planeAt = (cut: number, point: Vector3) => {
+  const { normal, constant } = placedPlanes[cut]
+  return normal[0] * point.x + normal[1] * point.y + normal[2] * point.z + constant
+}
+
+// Each cut's planes as each joint carries them back from the pose it was placed in, none for the scan's
+function heldIn(poses: readonly (Pose | null)[]): { planes: Float32Array; matrices: (Matrix4[] | null)[] } {
+  const planes = new Float32Array(jointPlaneCount * 3)
+  const matrices = poses.map((pose) => {
+    if (!pose) return null
+    const byName = skinningMatrices(bound, pose)
+    return jointNames.map((name) => byName[name])
+  })
+  placedPlanes.forEach((plane, cut) => jointPlanes(plane, matrices[cut], planes, cut * jointPlaneCount))
+  return { planes, matrices }
+}
+
+void test("cuts tested by their planes in the scan's pose keep, in a bent pose, just what the box they leave keeps", (t) => {
+  const { planes } = heldIn([null, null, null])
+  const byPlanes = cutTest(placedBox, bounds.half, [true, true, true])
+  // Every cut is tested by its planes alone, and the box is the whole bounds
+  assert.equal(byPlanes.bent, 7)
+  assert.deepEqual(byPlanes.open, [0, 0, 0])
+  assert.deepEqual([byPlanes.min, byPlanes.max], [bounds.half.map((v) => -v), bounds.half])
+  const held: HeldPlanes = { planes, bent: byPlanes.bent }
+  const { frames, matrices } = framesFor(bentPose())
+  let kept = 0
+  let cut = 0
+  let onAPlane = 0
+  sampledCells().forEach(({ rest, owner }, n) => {
+    // A point within a float's rounding of a plane may go either way
+    if (placedPlanes.some((_, c) => Math.abs(planeAt(c, rest)) < 1e-3)) {
+      onAPlane++
+      return
+    }
+    const posed = rest.clone().applyMatrix4(matrices[owner])
+    const camera = cameras[n % cameras.length]
+    const byBox = readThrough(frames, camera, posed, placedBox).claim
+    const planed = readThrough(frames, camera, posed, byPlanes, held).claim
+    assert.equal(planed?.joint, byBox?.joint)
+    assert.equal(planed?.claims, byBox?.claims)
+    if (byBox && planed) assert.ok(planed.rest.distanceTo(byBox.rest) < 1e-9)
+    if (byBox?.joint === owner) kept++
+    else cut++
+  })
+  t.diagnostic(`kept ${kept}, cut ${cut}, within a float of a plane ${onAPlane}`)
+  assert.ok(kept > 1000 && cut > 1000, `kept ${kept}, cut ${cut}`)
+})
+
+// Axial placed standing, Coronal with a knee up and Sagittal as the body was scanned, each drawn in three poses
+for (const drawn of ['bent', 'arms-out', 'knee-up']) {
+  void test(`cuts placed in other poses, drawn ${drawn}, keep each cell where its own joint's planes keep it, by where each cut's pose carries it`, (t) => {
+    const { planes, matrices: placedIn } = heldIn([libraryPose('standing'), libraryPose('knee-up'), null])
+    const cuts = cutTest(placedBox, bounds.half, [true, true, false])
+    // Axial and Coronal by their planes, Sagittal by the box
+    assert.equal(cuts.bent, 3)
+    assert.deepEqual(cuts.open, [1, 0, 0])
+    const held: HeldPlanes = { planes, bent: cuts.bent }
+    const { frames, matrices } = framesFor(drawn === 'bent' ? bentPose() : libraryPose(drawn))
+    let inside = 0
+    let outside = 0
+    let near = 0
+    let worst = 0
+    sampledCells().forEach(({ rest, owner }, n) => {
+      // Where each cut's pose carries the cell, by its owner, and how far inside its plane that lies; Sagittal's
+      // where the scan holds it
+      const margins = placedIn.map((cutPose, cut) => planeAt(cut, cutPose ? rest.clone().applyMatrix4(cutPose[owner]) : rest))
+      const margin = Math.min(...margins)
+      // The twin's test of the owner's planes is the plane at the cell's image, within a float's rounding
+      const inPlanes = heldInside(held, owner, rest.x, rest.y, rest.z)
+      worst = Math.max(worst, Math.abs(inPlanes - Math.min(margins[0], margins[1])))
+      assert.ok(Math.abs(inPlanes - Math.min(margins[0], margins[1])) < 1e-3, `${jointNames[owner]}: ${inPlanes} against ${Math.min(margins[0], margins[1])}`)
+      if (Math.abs(margin) < 1e-3) {
+        near++
+        return
+      }
+      const posed = rest.clone().applyMatrix4(matrices[owner])
+      const { mask, t: distance, claim } = readThrough(frames, cameras[n % cameras.length], posed, cuts, held)
+      if (margin > 0) {
+        // Kept: the ray's stretch through the owner's box, trimmed by its planes, holds the point, and the owner's
+        // candidate passes, so something is read there
+        assert.ok((mask.mask >> owner) & 1, `the ray misses the ${jointNames[owner]}'s planes`)
+        assert.ok(distance >= mask.from && distance <= mask.to)
+        assert.ok(claim, `nothing read ${margin} mm inside`)
+        inside++
+      } else {
+        // Cut: the owner never claims it
+        assert.notEqual(claim?.joint, owner, `the ${jointNames[owner]} read a point ${-margin} mm outside`)
+        outside++
+      }
+    })
+    t.diagnostic(`inside ${inside}, outside ${outside}, within a float of a plane ${near}; planes against the cells' images within ${worst.toExponential(2)} mm`)
+    assert.ok(inside > 1000 && outside > 1000, `inside ${inside}, outside ${outside}`)
+  })
+}
 
 // The male's 2 mm level as its file's header and bounds give it, measured from the file, which the repository doesn't
 // hold: its grid, and the centre of its bounds, which every point of its scene is placed about

@@ -15,7 +15,10 @@ import { modeIndex, sourceIndex, volumeMarch, type VolumeMarch } from './march.t
 // The Volume style: the body's 3D texture marched from the ray quad, in the mode, window and quality the look sets. A
 // posed body is marched by a material of its own, made the first time one is drawn, which reads it through the blended
 // read, its flesh bending with the bones about it, or through the rigid one, each point moving with one joint, as the
-// stage says; the quad wears whichever the body asks for, so a body with no pose is drawn by the material it always was
+// stage says; the quad wears whichever the body asks for, so a body with no pose is drawn by the material it always was.
+// Each posed march has a second material, made the first time a cut placed in a pose other than the scan's is open and
+// kept, which tests such a cut by each joint's planes of it; the quad wears it while one is open, so every other frame
+// is drawn as fast as it was before cuts were held so
 
 // The quad is drawn after everything else, so that what the march lays over is all there
 const quadRenderOrder = 1000
@@ -24,9 +27,9 @@ const leastWindow = 1e-3
 
 // The march lays what it gathers over what's behind, with its colour already multiplied by what it covers, so it tests
 // and writes no depth and is drawn last
-function marchMaterial(march: VolumeMarch) {
+function marchMaterial(colorNode: VolumeMarch['colorNode']) {
   const material = new NodeMaterial()
-  material.colorNode = march.colorNode
+  material.colorNode = colorNode
   material.transparent = true
   material.depthTest = false
   material.depthWrite = false
@@ -39,15 +42,23 @@ function marchMaterial(march: VolumeMarch) {
 export function createVolume({ webgpu, cue, events, reads }: StyleContext): StyleDrawing {
   const sampler = createBodySampler({ coverage: false })
   const march = volumeMarch(sampler, cue)
-  const material = marchMaterial(march)
+  const material = marchMaterial(march.colorNode)
   // It's hidden until a body gives it a texture
   const quad = createRayQuad(material)
   quad.renderOrder = quadRenderOrder
   quad.visible = false
 
   // Each posed march, its read and its sampler, which reads the coverage as well, made once a posed body is first drawn
-  // so, and the posed body it reads, with what its fourth channel holds
-  type Posing = { read: PosedRead | BlendedRead; sampler: BodySampler; march: VolumeMarch; material: NodeMaterial; bound: { body: Body; channel: Channel } | null }
+  // so, and the posed body it reads, with what its fourth channel holds; and its material for a cut placed in another
+  // pose, made once one is first open
+  type Posing = {
+    read: PosedRead | BlendedRead
+    sampler: BodySampler
+    march: VolumeMarch
+    material: NodeMaterial
+    planesMaterial: NodeMaterial | null
+    bound: { body: Body; channel: Channel } | null
+  }
   const posings: { rigid: Posing | null; blended: Posing | null } = { rigid: null, blended: null }
   const posingOf = (kind: 'rigid' | 'blended') => {
     const made = posings[kind]
@@ -64,13 +75,23 @@ export function createVolume({ webgpu, cue, events, reads }: StyleContext): Styl
       read = rigidRead
       posedMarch = volumeMarch(posedSampler, cue, rigidRead)
     }
-    const posedMaterial = quadMaterial(marchMaterial(posedMarch))
+    const posedMaterial = quadMaterial(marchMaterial(posedMarch.colorNode))
     posedMaterial.blendDst = material.blendDst
-    const posing: Posing = { read, sampler: posedSampler, march: posedMarch, material: posedMaterial, bound: null }
+    const posing: Posing = { read, sampler: posedSampler, march: posedMarch, material: posedMaterial, planesMaterial: null, bound: null }
     posings[kind] = posing
     return posing
   }
   const kinds = ['rigid', 'blended'] as const
+  // The material a posed march draws its frame by: the one that tests the planes while a cut placed in another pose is
+  // open, made the first time it's asked for, and the other at all other times
+  const materialOf = (made: Posing) => {
+    if (!made.march.planesOpen()) return made.material
+    if (!made.planesMaterial) {
+      made.planesMaterial = quadMaterial(marchMaterial(made.march.planesColorNode()))
+      made.planesMaterial.blendDst = made.material.blendDst
+    }
+    return made.planesMaterial
+  }
 
   // The volume whose texture the march reads, with what its fourth channel holds, and the mode the materials blend for
   let bound: { volume: Volume; channel: Channel } | null = null
@@ -125,7 +146,7 @@ export function createVolume({ webgpu, cue, events, reads }: StyleContext): Styl
           if (target) made.march.setSpacing(target.volume.spacing)
         }
       }
-      const shown = posing ? posingOf(reading).material : material
+      const shown = posing ? materialOf(posingOf(reading)) : material
       if (quad.material !== shown) quad.material = shown
 
       setMarch(march, body, look)
@@ -143,15 +164,25 @@ export function createVolume({ webgpu, cue, events, reads }: StyleContext): Styl
       }
       for (const kind of kinds) {
         const made = posings[kind]
-        if (made && made.material.blendDst !== material.blendDst) {
-          made.material.blendDst = material.blendDst
-          made.material.needsUpdate = true
+        if (!made) continue
+        for (const each of [made.material, made.planesMaterial]) {
+          if (each && each.blendDst !== material.blendDst) {
+            each.blendDst = material.blendDst
+            each.needsUpdate = true
+          }
         }
       }
     },
-    // The posed march drawn follows the bones once they've turned since it last did
+    // The posed march drawn follows the bones once they've turned since it last did, and the cuts as the stage placed
+    // them, by the material for them
     beforeFrame() {
-      for (const kind of kinds) if (posings[kind]?.bound) posings[kind]?.march.pose()
+      for (const kind of kinds) {
+        const made = posings[kind]
+        if (!made?.bound) continue
+        made.march.pose()
+        const shown = materialOf(made)
+        if (quad.material !== shown) quad.material = shown
+      }
     },
     dispose() {
       quad.geometry.dispose()
@@ -161,6 +192,7 @@ export function createVolume({ webgpu, cue, events, reads }: StyleContext): Styl
         const made = posings[kind]
         if (!made) continue
         made.material.dispose()
+        made.planesMaterial?.dispose()
         made.sampler.dispose()
         made.read.dispose()
       }

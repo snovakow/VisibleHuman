@@ -62,10 +62,13 @@ import { hitDepth, rayQuad } from '../rayQuad.ts'
 // are made in the scan, along the ray as the joint on the surface's inner side takes it back, and see the flesh that
 // still lies about that joint as it did: the halving, the look ahead and the slope, so a surface is found and lit as
 // the scan holds it, its slope turned out with the joint, and a face the pose has parted from the flesh beside it is
-// found where it parts, stepped by the rig's cells. The cuts act in the scan; a face cut open is met where a step
-// crosses into the box the cuts leave, and is shaded as a cut face is, by that face of the box turned out with the
-// joint. A shadow's march goes through the read too, its own ray tested against every joint's whole box, so a moved
-// limb throws its shadow from where it now is. A body with no pose is traced as it always was, by a material of its own.
+// found where it parts, stepped by the rig's cells. The cuts act in the scan: a cut placed with no motion, or as the
+// body was scanned, by the box the cuts leave, and one placed in another pose by the plane each joint carries it back
+// to the scan as, so it stays the section the pose it was placed in cut. A face cut open is met where a step crosses
+// into what the cuts leave, and is shaded as a cut face is, by that face of the box or that joint's plane, turned out
+// with the joint. A shadow's march goes through the read too, its own ray tested against every joint's whole box, so a
+// moved limb throws its shadow from where it now is. A body with no pose is traced as it always was, by a material of
+// its own.
 //
 // Blended, through the blended read (src/render/body/blendedRead.ts), a step reads the scan where the blend of the
 // joints about it carries it onto the step's point, so flesh bends with the bones. The skin there is the lesser of the
@@ -77,6 +80,10 @@ import { hitDepth, rayQuad } from '../rayQuad.ts'
 // nothing for a step inside the body, as it does here and there about a fold, the way out that makes is held until a
 // step finds something, and counts only by the air found between it and the flesh beyond. The shadows still go
 // through the rigid read, from where the blended read finds each surface
+//
+// A rigid trace is made twice: once testing the cuts by the box alone, and once testing those placed in another pose
+// by the joints' planes too, which a style draws by only while such a cut is open, so a frame with no such cut is
+// drawn by the box's trace alone
 
 // The skin lies where the coverage crosses the body decision, where the surface style meshes it too
 const skinIso = bodyCoverage / 255
@@ -132,6 +139,14 @@ export interface Raytrace {
   // The depth of the first surface the ray meets, from the trace itself, which runs here: a node material sets its
   // depth up before its colour, so the trace lives in the depth and the colour node reads what it left
   depthNode: Node<'float'>
+  // A posed trace's depth, made the first time it's asked for, by which a frame is drawn while a cut placed in a pose
+  // other than the scan's is open: it tests that cut by each joint's planes of it, which depthNode leaves out, since
+  // the test costs every frame of a shader that holds it on the GPU it was measured on, open or not. The colour node
+  // reads what either leaves
+  planesDepthNode(): Node<'float'>
+  // Whether a cut placed in a pose other than the scan's is open, as the posed read last took the cuts, so that a frame
+  // is to be drawn by planesDepthNode
+  planesOpen(): boolean
   trace: UniformNode<'int'>
   layers: UniformNode<'int'>
   shadows: UniformNode<'bool'>
@@ -198,9 +213,9 @@ export function raytrace(sampler: BodySampler, cue: DepthCue, posed?: PosedRead,
   const boneField = (p: Node<'vec3'>): Node<'float'> => sampler.fieldsAt(p).y.sub(boneThreshold)
   // Posed, the fields at a point of the scan as a joint holds them: the body's where the flesh lies as it did about the
   // joint, and within the cuts where they're asked for, and nothing elsewhere
-  const ownedFields = (joint: Node<'int'>, rest: Node<'vec3'>, cut: boolean): Node<'vec2'> => {
+  const ownedFields = (joint: Node<'int'>, rest: Node<'vec3'>, cut: boolean, byPlanes = false): Node<'vec2'> => {
     if (!posed) return sampler.fieldsAt(rest)
-    const kept = cut ? posed.sees(joint, rest).and(posed.insideCut(rest)) : posed.sees(joint, rest)
+    const kept = cut ? posed.sees(joint, rest).and(posed.insideCut(joint, rest, byPlanes)) : posed.sees(joint, rest)
     return select(kept, sampler.fieldsAt(rest), vec2(0))
   }
   // The field of the surface a hit is on, where which surface is the pixel's own, posed as the hit's joint's piece
@@ -221,8 +236,9 @@ export function raytrace(sampler: BodySampler, cue: DepthCue, posed?: PosedRead,
   // Where two joints claim a point, the one where the body's coverage is the greater keeps it
   const coverageAt = (rest: Node<'vec3'>) => sampler.fieldsAt(rest).x
 
-  const depthNode = rayQuad(entryMin, entryMax, ({ origin, direction, viewDir, tEnter, tExit }) => {
-    const ray = posed?.ray(origin, direction, tEnter, tExit, true)
+  // The trace, made to test the cuts by the box alone, or by each joint's planes of those placed in another pose too
+  const traceOf = (byPlanes: boolean) => rayQuad(entryMin, entryMax, ({ origin, direction, viewDir, tEnter, tExit }) => {
+    const ray = posed?.ray(origin, direction, tEnter, tExit, true, false, byPlanes)
     const blendedRay = blended?.ray(origin, direction, tEnter, tExit, (rest) => sampler.fieldsAt(rest))
     const tracesSkin = trace.notEqual(traceIndex.bone).toVar()
     const tracesBone = trace.notEqual(traceIndex.skin).toVar()
@@ -411,10 +427,11 @@ export function raytrace(sampler: BodySampler, cue: DepthCue, posed?: PosedRead,
         scanned = frame.rest
       } else if (posed && joint) {
         // Posed, the hit is read where its joint takes it back to in the scan; and a hit within the faces' tolerance
-        // of the plane of an open cut there is on a cut face, which the halving found where the step crossed into the
-        // box the cuts leave, and takes that plane's way out, turned out with the joint
+        // of the plane of an open cut there, the joint's own of a cut placed in another pose, is on a cut face, which
+        // the halving found where the step crossed into what the cuts leave, and takes that plane's way out, turned
+        // out with the joint
         const rest = posed.restOf(joint, p).toVar()
-        const nearest = posed.nearestCut(rest)
+        const nearest = posed.nearestCut(joint, rest, byPlanes)
         const onCut = cutFace.or(nearest.distance.lessThanEqual(faceTolerance)).toVar()
         If(cutFace, () => {
           outward.assign(faceNormalAt(p, entryMin, entryMax))
@@ -507,7 +524,7 @@ export function raytrace(sampler: BodySampler, cue: DepthCue, posed?: PosedRead,
       // from, or nothing
       let both: Node<'vec2'>
       if (posed && ray && joints) {
-        const claim = posed.claim(ray, t, at(t).toVar(), coverageAt, true)
+        const claim = posed.claim(ray, t, at(t).toVar(), coverageAt, true, byPlanes)
         both = vec2(0).toVar()
         If(claim.found, () => {
           both.assign(sampler.fieldsAt(claim.rest))
@@ -545,7 +562,7 @@ export function raytrace(sampler: BodySampler, cue: DepthCue, posed?: PosedRead,
     // box the cuts leave is found on its face
     const along = (bone: boolean, joint: Node<'int'> | undefined, cut: boolean) => (t: Node<'float'>) => {
       if (!posed || !joint) return (bone ? boneField : skinField)(at(t))
-      const both = ownedFields(joint, posed.restOf(joint, at(t)).toVar(), cut).toVar()
+      const both = ownedFields(joint, posed.restOf(joint, at(t)).toVar(), cut, byPlanes).toVar()
       return bone ? both.y.sub(boneThreshold) : both.x.sub(skinIso)
     }
 
@@ -941,6 +958,8 @@ export function raytrace(sampler: BodySampler, cue: DepthCue, posed?: PosedRead,
     colour.assign(vec4(gathered, transmittance.oneMinus()))
     return hitDepth(firstHit, viewDir)
   })
+  const depthNode = traceOf(false)
+  let planesDepth: Node<'float'> | null = null
 
   // The steps follow the voxel spacing, the step's share, the cut box and the grid's box as they stand; posed, the
   // posed bounds take the place of both, since a ray and a shadow may cross all of them
@@ -961,6 +980,11 @@ export function raytrace(sampler: BodySampler, cue: DepthCue, posed?: PosedRead,
   return {
     colorNode: colour,
     depthNode,
+    planesDepthNode() {
+      planesDepth ??= traceOf(true)
+      return planesDepth
+    },
+    planesOpen: () => (posed?.bentCuts.value ?? 0) !== 0,
     trace,
     layers,
     shadows,

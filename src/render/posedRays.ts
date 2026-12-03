@@ -1,9 +1,10 @@
 import { Matrix3, Matrix4, Vector3 } from 'three'
+import { planeStride } from '../rig/cutPose.ts'
 import { ownerJoint, type SceneBox } from '../rig/owners.ts'
 import { jointNames } from '../rig/rig.ts'
 import type { Triple } from '../volume/format.ts'
 import type { CutBox } from './cuts.ts'
-import { slab } from './rays.ts'
+import { leastDirection, slab } from './rays.ts'
 
 // The posed read on the CPU: how the per-pixel styles read a posed body, point by point along each pixel's ray, in
 // the posed scene. A point of the scan moves with the joint that owns its cell, rigidly, so a posed point came from
@@ -11,8 +12,11 @@ import { slab } from './rays.ts'
 // lies in the joint's box and its cell is the joint's own. Each joint's frame is set once a frame, for the bones as
 // they stand and the cuts as they are; then, once a pixel, the ray is taken back into every joint's frame and tested
 // against its box, which leaves a mask of the joints it can meet and where the first enters and the last leaves; and
-// then each read along the ray tries the masked joints alone. src/render/body/posedRead.ts holds the same in TSL, so
-// that what the tests prove here is what the shaders do
+// then each read along the ray tries the masked joints alone. A cut placed in a pose other than the scan's is tested
+// by the planes each joint carries it back to the scan as (src/rig/cutPose.ts): a point a joint claims is kept where
+// it lies inside that joint's plane of each such cut, and the stretch of the ray through the joint's box is trimmed
+// to the joint's side of them; a cut placed in the scan's pose is the box it always was. src/render/body/posedRead.ts
+// holds the same in TSL, so that what the tests prove here is what the shaders do
 
 export const jointCount = jointNames.length
 
@@ -73,6 +77,55 @@ export function settleFrames(frames: JointFrames, skinning: readonly Matrix4[], 
   }
 }
 
+// The cuts' bits, in the order cutPlanes gives their planes: Axial, Coronal, Sagittal
+export const cutCount = 3
+
+// How the cuts are tested, as the reads' uniforms hold them: the box the cuts placed in the scan's pose leave, each
+// face of a cut placed in another pose put back at the bounds, since such a cut is no box; which axes those cuts in
+// the scan's pose cut along, x for Sagittal, y for Axial and z for Coronal, 1 for each that's open, which tells the
+// reads which faces of the box are cuts; and, bit c for cut c, the cuts open in a pose other than the scan's, which are
+// tested by each joint's plane
+export interface CutTest extends CutBox {
+  open: Triple
+  bent: number
+}
+
+// The test for the box the cuts leave of the bounds with these half extents, and for whether each cut is placed in a
+// pose other than the scan's, as PosedCuts' bent says
+export function cutTest(box: CutBox, half: Triple, bent: readonly boolean[]): CutTest {
+  // Axial keeps y at or below its plane, Coronal z, and Sagittal keeps x at or above it, so each opens one face
+  const axial = box.max[1] < half[1]
+  const coronal = box.max[2] < half[2]
+  const sagittal = box.min[0] > -half[0]
+  const held = [axial && bent[0], coronal && bent[1], sagittal && bent[2]]
+  return {
+    min: [held[2] ? -half[0] : box.min[0], box.min[1], box.min[2]],
+    max: [box.max[0], held[0] ? half[1] : box.max[1], held[1] ? half[2] : box.max[2]],
+    open: [sagittal && !held[2] ? 1 : 0, axial && !held[0] ? 1 : 0, coronal && !held[1] ? 1 : 0],
+    bent: (held[0] ? 1 : 0) | (held[1] ? 2 : 0) | (held[2] ? 4 : 0),
+  }
+}
+
+// The cuts' planes as each joint carries them back to the scan, jointPlaneCount numbers a cut (PosedCuts' planes),
+// with the cuts whose planes those are and not the box's, bit c for cut c
+export interface HeldPlanes {
+  planes: ArrayLike<number>
+  bent: number
+}
+
+// How far inside every cut a joint's planes test a point of the scan lies, as that joint holds it: the least of its
+// planes of the bent cuts at the point, and infinite where no cut is bent
+export function heldInside(held: HeldPlanes, joint: number, x: number, y: number, z: number): number {
+  let least = Infinity
+  for (let cut = 0; cut < cutCount; cut++) {
+    if (!((held.bent >> cut) & 1)) continue
+    const p = (cut * jointCount + joint) * planeStride
+    const { planes } = held
+    least = Math.min(least, planes[p] * x + planes[p + 1] * y + planes[p + 2] * z + planes[p + 3])
+  }
+  return least
+}
+
 // A joint's box as a ray tests it: where it's cut, the part of it the cuts leave, since a cut acts where the scan holds
 // each point; false where nothing is left. A shadow is thrown by all of the body, cut or not, so its ray takes the
 // whole box
@@ -88,8 +141,9 @@ function testedBox(frames: JointFrames, joint: number, cut: CutBox | undefined):
 }
 
 // The joints a ray may meet between two distances along it: bit n set for joint n where the ray, taken back into the
-// joint's frame, crosses its box there, as the cuts leave it where they're given; and where the first of those
-// crossings begins and the last ends, from and to, which are infinite and minus infinite where it meets none
+// joint's frame, crosses its box there, as the cuts leave it where they're given, its stretch trimmed to the joint's
+// side of each bent cut's plane where planes are given; and where the first of those crossings begins and the last
+// ends, from and to, which are infinite and minus infinite where it meets none
 export interface JointMask {
   mask: number
   from: number
@@ -100,7 +154,7 @@ const jointOrigin = new Vector3()
 const jointDirection = new Vector3()
 const jointTurn = new Matrix3()
 
-export function jointMask(frames: JointFrames, origin: Vector3, direction: Vector3, tEnter: number, tExit: number, cut?: CutBox): JointMask {
+export function jointMask(frames: JointFrames, origin: Vector3, direction: Vector3, tEnter: number, tExit: number, cut?: CutBox, held?: HeldPlanes): JointMask {
   let mask = 0
   let from = Infinity
   let to = -Infinity
@@ -112,8 +166,22 @@ export function jointMask(frames: JointFrames, origin: Vector3, direction: Vecto
     // are the same in every frame
     jointDirection.copy(direction).applyMatrix3(jointTurn.setFromMatrix4(inverse))
     const crossing = slab(jointOrigin, jointDirection, tested.min, tested.max)
-    const enter = Math.max(crossing.tEnter, tEnter)
-    const exit = Math.min(crossing.tExit, tExit)
+    let enter = Math.max(crossing.tEnter, tEnter)
+    let exit = Math.min(crossing.tExit, tExit)
+    // Along the ray a plane's value changes by its normal's share of the direction: the ray enters its side where that
+    // rises and leaves it where it falls, the share kept off zero by the slab's least, as the shader keeps it
+    if (cut && held) {
+      for (let c = 0; c < cutCount; c++) {
+        if (!((held.bent >> c) & 1)) continue
+        const p = (c * jointCount + joint) * planeStride
+        const { planes } = held
+        const at = planes[p] * jointOrigin.x + planes[p + 1] * jointOrigin.y + planes[p + 2] * jointOrigin.z + planes[p + 3]
+        const along = planes[p] * jointDirection.x + planes[p + 1] * jointDirection.y + planes[p + 2] * jointDirection.z
+        const rate = (along >= 0 ? 1 : -1) * Math.max(Math.abs(along), leastDirection)
+        if (rate > 0) enter = Math.max(enter, -at / rate)
+        else exit = Math.min(exit, -at / rate)
+      }
+    }
     if (exit < enter) continue
     mask |= 1 << joint
     from = Math.min(from, enter)
@@ -142,7 +210,8 @@ const candidate = new Vector3()
 const cellPlace = new Vector3()
 
 // The point of the scan a posed point at a distance along a ray is read at, or none where no joint the ray can meet
-// owns the cell its candidate falls in, within the cuts where they're given. Where two joints' candidates both pass,
+// owns the cell its candidate falls in, within the cuts where they're given: inside the box, and inside each bent cut's
+// plane as the candidate's joint carries it, where planes are given. Where two joints' candidates both pass,
 // the one where the body's coverage is the greater wins, the lower joint on a tie, so the choice is a function of the
 // point and cannot flicker
 export function claimAt(
@@ -153,6 +222,7 @@ export function claimAt(
   point: Vector3,
   coverageAt: (rest: Vector3) => number,
   cut?: CutBox,
+  held?: HeldPlanes,
 ): Claim | null {
   if (t < ray.from || t > ray.to) return null
   let found: Claim | null = null
@@ -164,6 +234,7 @@ export function claimAt(
     candidate.copy(point).applyMatrix4(frames.inverses[joint])
     const { min, max } = tested
     if (candidate.x < min[0] || candidate.y < min[1] || candidate.z < min[2] || candidate.x > max[0] || candidate.y > max[1] || candidate.z > max[2]) continue
+    if (cut && held && heldInside(held, joint, candidate.x, candidate.y, candidate.z) < 0) continue
     cellPlace.copy(candidate).applyMatrix4(cells.toCell)
     const i = Math.min(Math.max(Math.floor(cellPlace.x), 0), nx - 1)
     const j = Math.min(Math.max(Math.floor(cellPlace.y), 0), ny - 1)

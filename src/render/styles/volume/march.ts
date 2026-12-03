@@ -105,6 +105,13 @@ export interface VolumeMarch {
   // covers as its alpha. The glow is added rather than laid over, so its alpha is its brightest channel, which keeps
   // the colour no brighter than the alpha, as a premultiplied canvas expects
   colorNode: Node<'vec4'>
+  // A posed march's colour, made the first time it's asked for, by which a frame is drawn while a cut placed in a pose
+  // other than the scan's is open: it tests that cut by each joint's planes of it, which colorNode leaves out, so that
+  // every other frame costs what it did before such cuts were tested
+  planesColorNode(): Node<'vec4'>
+  // Whether a cut placed in a pose other than the scan's is open, as the posed read last took the cuts, so that a frame
+  // is to be drawn by planesColorNode
+  planesOpen(): boolean
   mode: UniformNode<'int'>
   densitySource: UniformNode<'int'>
   opacity: UniformNode<'float'>
@@ -176,8 +183,9 @@ export function volumeMarch(sampler: BodySampler, depthCue: DepthCue, posed?: Po
   const rayCue = posed ? depthCue.within(posed.center, posed.half) : blended ? depthCue.within(blended.center, blended.half) : depthCue
   const entryMin = posed ? posed.boundsMin : blended ? blended.boundsMin : cutMin
   const entryMax = posed ? posed.boundsMax : blended ? blended.boundsMax : cutMax
-  const colorNode = rayQuad(entryMin, entryMax, ({ origin, direction, viewDir, tEnter, tExit }) => {
-    const ray = posed?.ray(origin, direction, tEnter, tExit, true)
+  // The march, made to test the cuts by the box alone, or by each joint's planes of those placed in another pose too
+  const marchOf = (byPlanes: boolean) => rayQuad(entryMin, entryMax, ({ origin, direction, viewDir, tEnter, tExit }) => {
+    const ray = posed?.ray(origin, direction, tEnter, tExit, true, false, byPlanes)
     const blendedRay = blended?.ray(origin, direction, tEnter, tExit, (rest) => vec2(sampler.coverageAt(rest), 0))
     // The first step is offset by a share of a step from a hash of the pixel's place, which trades the bands that
     // equal steps draw for fine noise
@@ -220,7 +228,7 @@ export function volumeMarch(sampler: BodySampler, depthCue: DepthCue, posed?: Po
         // Where the blend moves nothing the slope's normal is the posed one already, as Motion none reads it
         carry = (normal) => select(claim.still, normal, blended.posedNormal(claim.turn, normal))
       } else if (posed && ray) {
-        const claim = posed.claim(ray, t, p, (rest) => sampler.coverageAt(rest), true)
+        const claim = posed.claim(ray, t, p, (rest) => sampler.coverageAt(rest), true, byPlanes)
         texel = vec4(0).toVar()
         If(claim.found, () => {
           texel.assign(sampler.texelAt(claim.rest))
@@ -295,6 +303,8 @@ export function volumeMarch(sampler: BodySampler, depthCue: DepthCue, posed?: Po
       })
     return result
   })
+  const colorNode = marchOf(false)
+  let planesColor: Node<'vec4'> | null = null
 
   // The step and the most steps follow the voxel spacing, the step's share and the box the rays are clipped to as they
   // stand, the cut box or the posed bounds: the diagonal of the box in steps, and one more for the first step's offset
@@ -307,6 +317,11 @@ export function volumeMarch(sampler: BodySampler, depthCue: DepthCue, posed?: Po
 
   return {
     colorNode,
+    planesColorNode() {
+      planesColor ??= marchOf(true)
+      return planesColor
+    },
+    planesOpen: () => (posed?.bentCuts.value ?? 0) !== 0,
     mode,
     densitySource,
     opacity,
