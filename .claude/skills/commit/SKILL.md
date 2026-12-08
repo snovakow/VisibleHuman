@@ -26,7 +26,7 @@ allowed-tools:
   - Bash(npm version * --no-git-tag-version)
   - Bash(node ${CLAUDE_SKILL_DIR}/scripts/scan.mjs *)
 metadata:
-  baseline: 2026-11-21
+  baseline: 2026-12-07
 ---
 
 # Commit a reviewed batch
@@ -76,6 +76,7 @@ VisibleHuman is a React Three Fiber app in TypeScript, built with Vite, that dra
 ## Rules that hold throughout
 
 - Run in a fresh thread, as the first thing in it. A thread that made the changes under review remembers making them and cannot review them from the repository alone, and one that has already run this would run it again over the same work. So if anything precedes this command in the thread, an earlier message, work done here or a summary carried over from a longer context, stop before anything is read or run, and say to start a new thread with `/commit` as its first message.
+- The frontmatter's `effort: max` holds for the turn this command starts and for no later one. A turn that opens later, on the user's message, on the notice that a background command has finished or on another thread's message, runs at whatever the window is set to, which `echo $CLAUDE_EFFORT` prints. So keep the run in its first turn: run a check in the foreground wherever it fits the ten minutes a foreground command can be given, and put one in the background only where it cannot, since a turn that ends to wait on one comes back at the window's setting. At the start of every later turn, before anything else, read that effort. Below max with judgment still ahead, any of steps 1 to 6, a fix, a message or the changelog section still to write, or a failed check to mend: do nothing else, say what the window is set to, ask the user to set it to max, and go on at their "continue". Below max with only the planned commits to make, checks to read where they pass and step 8 ahead: go on, and say in the report from which step the run was at which effort. The user is asked only where it changes what the review is worth, and never before a run.
 - Never push. Never create, switch or delete a branch, and never clone or copy the repository to rehearse a step: the checks on each step and the undo point are the safety net. Never run anything that discards the user's work: no `git reset --hard`, no `git checkout -- <file>` over their edits, no `git clean`, no `git stash drop`.
 - Never rewrite a pushed commit, or anything at or below the baseline. A problem there is reported, not fixed; a fix to pushed work is a new commit.
 - Note `git rev-parse HEAD` before changing anything and give it in the report as the undo point; after a fast-forward in step 1, the tip it moved to, since what it brought in is pushed and not the run's to undo.
