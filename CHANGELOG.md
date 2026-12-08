@@ -2,6 +2,10 @@
 
 Version Release Notes
 
+## 0.13.1 - 2026-12-08
+
+- Backend improvements
+
 ## 0.13.0 - 2026-12-03
 
 - Cuts on the posed body in the volume and raytrace styles, each flat across the body in the pose it was set in and staying with that section of the anatomy as the body moves
