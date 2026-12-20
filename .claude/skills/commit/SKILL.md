@@ -26,7 +26,7 @@ allowed-tools:
   - Bash(npm version * --no-git-tag-version)
   - Bash(node ${CLAUDE_SKILL_DIR}/scripts/scan.mjs *)
 metadata:
-  baseline: 2026-12-07
+  baseline: 2026-12-19
 ---
 
 # Commit a reviewed batch
@@ -154,7 +154,7 @@ Its **Attention** section lists what needs the user. Stop and ask about each bef
 - a file that looks like it should not be tracked, or a large one
 - commits above the newest pushed commit where no version commit stands. They may be work a thread committed that nobody reviewed, or a run's own commits not yet pushed, and nothing in the repository says which. Ask before reading any of them, listing them oldest first by hash and subject, with these choices: review them all; commit the working tree only, treating all of them as reviewed; or stop, so the user can push first and run again. Say in the question that to keep some and review the rest, the user chooses Other and types the hash of the last commit to keep: that commit and everything below it stay as they are, and the review starts with the commit after it. A hash that names exactly one listed commit becomes this run's baseline, as the newest of them does for the working tree only: run the scan again with `--since <hash>`, and read nothing at or below it. Anything else, ask again rather than guess.
 
-If nothing is new since the baseline, with no range commits, a clean tree and nothing untracked, say so and stop.
+If nothing is new since the baseline, with no range commits, a clean tree and nothing untracked, say so and stop, and end that message with `Nothing new to commit`, alone in a paragraph of its own as its last line, so that this end shows as plainly as a complete run's `Done`.
 
 Settle whether this run ends with a version commit, from the Version commits setting and the scan's Versioning line. Then open the first message with the baseline, by hash and subject, and the version, if the run writes one: the number the arguments give, or the three the scan lists, one for each release level, with a word that the review settles which. A baseline found lower than expected, or a number the user did not expect, is then seen before anything acts on it.
 
@@ -244,7 +244,9 @@ Then report, briefly:
 - the version change and the changelog section as written, with how each change in the release was read, as a feature, a fix a user could see, a small change or backend work, so that a misreading shows; and any doc claim only the user can confirm
 - files left uncommitted, each with the reason
 - the checks that ran, with their results
-- the undo point: nothing was pushed, and `git reset --soft <starting hash>` returns the branch to where it stood with every change the run made left staged. Without version commits, say too that pushing is what closes the run: until then, the next run asks about these commits before reviewing them again.
+- the undo point: nothing was pushed, and `git reset --soft <starting hash>` returns the branch to where it stood with every change the run made left staged. Give that command alone in a fenced block, the hash written out, so that it is copied with its button and never typed out from a line. Without version commits, say too that pushing is what closes the run: until then, the next run asks about these commits before reviewing them again.
+
+Where the run is complete and successful, end the report with `Done`, alone in a paragraph of its own as the last line of the message: every planned commit is made, the version commit among them where the run ends with one, and this step's verification holds. The end of the thread then shows, without the report being read, that the run finished. Nothing follows the word, and no other message of the run carries it: one that stops to ask, that finds nothing new to commit, or that ends on a failed check, a conflict or a step the run could not finish closes on that instead.
 
 ## 9. After the report
 
